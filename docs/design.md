@@ -555,6 +555,70 @@ sessions keep going). `[device] name` / `listen_port` changes are reported as ne
 restart. There is no file watcher: edit, then `enishi reload`. Pairing uses the same
 path, so it also picks up pending manual edits.
 
+### 6.2 Threat model (hardening plan — decisions D19–D26, §10)
+
+enishi is, functionally, a remote-execution agent: a paired peer with `exec` gets a shell.
+The tunnel itself is strong; the risk lives at its edges.
+
+**Assets**: the device identity key, the ability to run code on a peer (`exec`, `mcp`,
+services, `update`), local-only TCP services reachable through `forward`, the config
+(peers + grants), and the audit trail.
+
+**Attackers**: (A1) network attacker on the path or a relay; (A2) unknown device that
+can reach the UDP port; (A3) a compromised paired device; (A4) a local process running as
+the same OS user on either host (malware, a compromised agent or MCP); (A5) a stolen
+device, disk or backup; (A6) supply chain (release assets, installer).
+
+| # | Surface | Status | Evidence |
+|---|---|---|---|
+| S1 | Transport: QUIC + TLS 1.3, mutual auth with Ed25519 endpoint ids; unknown ids rejected at the handshake | Mitigated | `daemon.rs` hooks, §6 |
+| S2 | Pairing secret: 128-bit, one use, constant-time compare, TTL ≤ 24 h | Mitigated (brute force infeasible) | §6.1, `pairing.rs` |
+| S3 | Unknown ids are allowed on the pair ALPN while an invite is open — no rate limit | Partial (DoS only) | §6.1 |
+| S4 | Identity key at rest: plaintext 32 bytes; Linux 0600 in a 0700 dir; Windows relies on the inherited `%APPDATA%` ACL (SYSTEM, Administrators, user) — the "tighter ACL set by the installer" mentioned in `identity.rs` does not exist; `%APPDATA%` is the **Roaming** profile (roams/backs up) | Partial | `identity.rs:23`, no ACL code in `install/` |
+| S5 | Local IPC: Linux socket 0600, Windows pipe rejects remote clients but accepts **any process of the same user**; no further authentication — any local process can ask the daemon to `exec` on every peer that grants it (lateral movement A4) | **Open** | `ipc.rs:224`, `ipc.rs:284` |
+| S6 | Config integrity: `enishi.toml` is writable by the user and `reload` (also over IPC) applies new peers and grants with no confirmation | **Open** (A4 can add itself as a peer) | §6.1 Reload |
+| S7 | Grant granularity: `exec = true` is a full shell; `Rules` (allowlists) are modelled but refused | Partial | `policy.rs:27` |
+| S8 | Detached-session resume: bound to the peer name and a 128-bit token compared in constant time | Mitigated | `detach.rs:179-188` |
+| S9 | Wire limits: frames ≤ 1 MiB, queued frames ≤ 64, unacked input ≤ 8 MiB; no cap on streams or sessions per peer | Partial (authenticated DoS) | `frame.rs:11`, `session.rs:53,115` |
+| S10 | Update: the binary is verified only against `SHA256SUMS` from the same GitHub release — a compromised release (A6) gets code execution on every device that updates | **Open** | `install/fetch.rs:142-154` |
+| S11 | Revocation: removing a peer needs a config edit + reload on each device; no command, and no way to tell the other devices a key is compromised | Partial | §6.1 |
+| S12 | Audit log: plain JSONL, writable by the user, no rotation (2.4 MB after two weeks), 0644 (dir is 0700) | Partial | `audit.rs` |
+| S13 | Discovery/relay: iroh `presets::N0` (public n0 relays + DNS discovery); relays see only ciphertext, ids stay authenticated, but n0 learns which ids talk and when | Accepted (metadata) | `daemon.rs:797` |
+| S14 | Windows reputation: unsigned binary, `enishiw.exe` patched locally (unique hash), quarantined by Defender ML (`Bearfoos.A!ml`) | Open (availability) | §7, Defender incident 2026-11-27 |
+
+**Decisions** (option (a) chosen for all, see §10; the others are kept for context):
+
+- **D19 — IPC authentication (S5).** (a) The daemon checks the client binary: peer credentials (`SO_PEERCRED` / `GetNamedPipeClientProcessId`) → the executable path must be the installed enishi; plus a per-session **local capability token** file (0600) that `exec`/`mcp`/`forward` callers must present, so arbitrary local processes can't drive the link. (b) Path check only. (c) Keep as is (same user = trusted, like `ssh-agent`). Note: no option fully stops malware running as the same user — the goal is to raise the cost and make it auditable.
+- **D20 — Sensitive grants need local consent (S5/S6/S7).** (a) New peers and new grants take effect only after an interactive confirmation on the device that grants them (TTY prompt / Windows toast or UAC-style dialog), never from IPC alone; `reload` refuses to widen grants silently. (b) Confirm only new peers. (c) Status quo.
+- **D21 — Fine-grained grants (S7).** (a) Implement `ExecPolicy::Rules` (allow/deny on argv[0] + optional regex), plus `forward` and `mcp` allowlists; keep `exec = true` as an explicit "full shell". (b) Defer.
+- **D22 — Key protection at rest (S4).** (a) Windows: move the key to `%LOCALAPPDATA%` (non-roaming), encrypt with DPAPI (user scope) and set an explicit user-only ACL; Linux: keep 0600, refuse to start if looser, optional keyring. (b) Only the explicit ACL + LocalAppData. (c) Status quo.
+- **D23 — Revocation (S11).** (a) `enishi peer remove <name>` (kills live + detached sessions immediately) and `enishi peer revoke <id>` that broadcasts a signed revocation to the remaining peers. (b) Local `peer remove` only.
+- **D24 — Signed releases (S10, S14).** (a) Sign release assets with a minisign key held offline/in CI secret; `install`/`update` verify the signature with the public key compiled into the binary, `SHA256SUMS` stays as transport integrity; ship `enishiw.exe` as a CI-built GUI-subsystem binary (no local patching); Authenticode via SignPath (OSS) later. (b) Authenticode only.
+- **D25 — Resource limits (S3, S9).** (a) Caps per peer: concurrent sessions/streams, pair attempts per minute per id/IP, detached sessions total. (b) Defer.
+- **D26 — Audit trail (S12).** (a) Rotation (size-based), 0600, append-only hash chain so tampering is detectable. (b) Rotation + 0600 only.
+
+### 6.3 Red-team test plan
+
+Run only against scratch daemons (ports 7831–7839, units `enishi-rt-*`, own config dirs) —
+never the live pair. Each vector gets a PoC script, the expected secure outcome and the
+real result.
+
+| Vector | Attacker | Attack | Expected |
+|---|---|---|---|
+| Impersonation | A2 | Dial with a fresh key claiming a paired device name / copied addrs | Rejected at handshake, logged |
+| Stolen key replay | A5 | Copy `identity.key` to another host and connect | Today: accepted (by design) — measures D22/D23 |
+| Pair brute force / flood | A2 | Open invite, flood `pair/1` with random secrets | Every attempt refused; with D25, rate-limited |
+| Pair code leak | A2 | Use a consumed / expired code | `invite already used` / `expired` |
+| MITM on discovery | A1 | Poison discovery/addrs to point at an attacker endpoint | TLS id mismatch, no connection |
+| IPC hijack | A4 | Unrelated process (python) opens the socket/pipe and requests `exec` on the peer | Today: succeeds — measures D19 |
+| Config tamper | A4 | Append a peer + grants to `enishi.toml`, call `reload` | Today: succeeds — measures D20 |
+| Session hijack | A3 | Resume another peer's detached session id with a guessed token | Refused |
+| Wire fuzz | A3 | Malformed postcard, oversized/truncated frames, unknown enum tags | Stream closed, daemon stays up |
+| Resource exhaustion | A3 | Open thousands of sessions/streams, never read output | Bounded memory; with D25, capped |
+| Args/env injection | A3 | `allow_args=false` service with args; env like `NODE_OPTIONS` via exec/services | Refused per grant; documented |
+| Forward escape | A3 | Request a forward to a host:port not published | Refused (only published TCP services) |
+| Malicious update | A6/A3 | `update --from-file` / mock release with a tampered binary | Today: only checksum — measures D24 |
+
 ## 7. Platform specifics
 
 **Installing (v0.1 step 6).** No installer packages: the binary installs itself, per user,
@@ -755,3 +819,11 @@ builds for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` + `SHA256SUMS
 | **D16** | Remote update needs its own grant `[grants.<peer>] update = true` (default deny, `enishi grant <peer> --update`, one `authorize_update`). `exec = true` does not imply it: exec can already run an installer, but `update` is a narrow, audited capability (fixed binary source, checksum, rollback) that a device may want to give a peer that has no shell at all. `update --status` needs the same grant. |
 | **D17** | Updates never run inside the daemon's lifetime: stage 1 verifies and stages, stage 2 is detached (Linux: transient `systemd-run --user` unit, fallback `setsid -f`; Windows: job breakaway checked with `IsProcessInJob`, fallback one-shot scheduled task) and owns stop → swap → start → health check (new version over IPC), rolling back to the backed-up binary and record on any failure after the stop. Progress is a phase timeline in `update.json` (+ `update.log`), which is also what a remote caller polls. |
 | **D18** | Service sessions survive link loss: the serving side detaches (process kept for `detach_ttl`, default 10 min, `0` = off; output into a bounded numbered replay buffer, stdin paused) and the caller daemon resumes the same process with `{id, token, seq}` on reconnect; input/output are acked both ways so nothing is lost or duplicated. Fallback (expired / peer restarted / overflow) is the old respawn + handshake replay. Exec stays non-resumable. The MCP shim keeps in-flight requests up to 30 s and fails new ones fast while detached (§5.1). |
+| **D19** | Local IPC is authenticated: the daemon resolves the client process (peer credentials / pipe client PID) and requires the installed enishi executable, plus a per-boot local capability token (0600 / user-only ACL) for `exec`, `mcp`, `forward` and config-changing requests. Raises the cost for same-user malware and makes attempts auditable; it is not a complete defence against it. |
+| **D20** | Widening trust needs local consent: new peers and grants become effective only after an interactive confirmation on the granting device (TTY prompt / Windows dialog); `reload` never widens grants silently (it reports them as pending). |
+| **D21** | Fine-grained grants: `ExecPolicy::Rules` (allow/deny on argv[0], optional regex) for `exec` and `mcp`, plus an allowlist for `forward`; `exec = true` stays as the explicit full-shell grant. |
+| **D22** | Key at rest: Windows moves the key to `%LOCALAPPDATA%` (non-roaming), encrypts it with DPAPI (user scope) and sets an explicit user-only ACL; Linux keeps 0600 and the daemon refuses to start with looser permissions; optional OS keyring later. |
+| **D23** | Revocation: `enishi peer remove <name>` drops the peer and kills its live and detached sessions at once; `enishi peer revoke <id>` also sends a signed revocation to the remaining peers. |
+| **D24** | Signed releases: assets signed with minisign (key in CI secret / offline), verified by `install`/`update` with the public key compiled in; `SHA256SUMS` stays for transport integrity; `enishiw.exe` is built in CI as a GUI-subsystem binary (no local PE patching); Authenticode via SignPath later. |
+| **D25** | Resource limits per peer: concurrent sessions/streams, detached sessions total, and pair attempts per minute per id/address. |
+| **D26** | Audit trail: size-based rotation, 0600, append-only hash chain so tampering is detectable. |
