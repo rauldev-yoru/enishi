@@ -1,9 +1,7 @@
 //! Pure generators for the install artifacts (testable on every OS): the systemd user unit,
-//! the Task Scheduler XML, the PE subsystem flip and the printed elevated commands.
+//! the Task Scheduler XML and the printed elevated commands.
 
 use std::path::Path;
-
-use anyhow::{Result, bail};
 
 /// Quote one argument for a systemd `ExecStart=` line (`%` specifiers and `$` variables
 /// escaped so paths are taken literally).
@@ -244,43 +242,6 @@ pub fn utf16le_bom(s: &str) -> Vec<u8> {
     out
 }
 
-const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
-const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
-
-/// Turn a console (CUI) PE image into a GUI-subsystem one in place — what `editbin
-/// /SUBSYSTEM:WINDOWS` does. Windows then starts it without allocating a console, so the
-/// logon task runs the daemon with no window at all. Only the 2-byte Subsystem field of the
-/// optional header changes (the PE checksum is not checked for user-mode images).
-pub fn pe_to_gui(image: &mut [u8]) -> Result<()> {
-    let u16_at = |b: &[u8], o: usize| b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
-    let u32_at = |b: &[u8], o: usize| {
-        b.get(o..o + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    };
-    if image.get(0..2) != Some(b"MZ") {
-        bail!("not a PE image (no MZ header)");
-    }
-    let Some(pe) = u32_at(image, 0x3C).map(|v| v as usize) else {
-        bail!("truncated PE image");
-    };
-    if image.get(pe..pe + 4) != Some(b"PE\0\0") {
-        bail!("not a PE image (no PE signature)");
-    }
-    let opt = pe + 4 + 20;
-    match u16_at(image, opt) {
-        Some(0x10b) | Some(0x20b) => {}
-        _ => bail!("unknown PE optional header magic"),
-    }
-    let sub = opt + 68;
-    match u16_at(image, sub) {
-        Some(IMAGE_SUBSYSTEM_WINDOWS_CUI) | Some(IMAGE_SUBSYSTEM_WINDOWS_GUI) => {}
-        Some(other) => bail!("unexpected PE subsystem {other}"),
-        None => bail!("truncated PE image"),
-    }
-    image[sub..sub + 2].copy_from_slice(&IMAGE_SUBSYSTEM_WINDOWS_GUI.to_le_bytes());
-    Ok(())
-}
-
 /// PowerShell single-quoted literal.
 pub fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
@@ -379,30 +340,5 @@ mod tests {
             elevated_firewall_remove_cmd("enishi", &[Path::new(r"C:\P\enishiw.exe")]),
             r#"Start-Process -Verb RunAs -Wait -FilePath cmd -ArgumentList '/c netsh advfirewall firewall delete rule name="enishi" & netsh advfirewall firewall delete rule name=all program="C:\P\enishiw.exe"'"#
         );
-    }
-
-    fn fake_pe(subsystem: u16) -> Vec<u8> {
-        let mut b = vec![0u8; 0x200];
-        b[0..2].copy_from_slice(b"MZ");
-        b[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        b[0x80..0x84].copy_from_slice(b"PE\0\0");
-        let opt = 0x80 + 24;
-        b[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
-        b[opt + 68..opt + 70].copy_from_slice(&subsystem.to_le_bytes());
-        b
-    }
-
-    #[test]
-    fn pe_subsystem_flip() {
-        let mut b = fake_pe(3);
-        let before = b.clone();
-        pe_to_gui(&mut b).unwrap();
-        let opt = 0x80 + 24;
-        assert_eq!(u16::from_le_bytes([b[opt + 68], b[opt + 69]]), 2);
-        let changed: Vec<usize> = (0..b.len()).filter(|&i| b[i] != before[i]).collect();
-        assert_eq!(changed, vec![opt + 68]);
-        assert!(pe_to_gui(&mut fake_pe(2)).is_ok(), "already GUI is fine");
-        assert!(pe_to_gui(&mut fake_pe(1)).is_err(), "native driver refused");
-        assert!(pe_to_gui(&mut b"\x7fELF....".to_vec()).is_err());
     }
 }

@@ -3,8 +3,8 @@
 //! started from (bug #11, design D16/D17).
 //!
 //! Stage 1 (`enishi update`, in the caller's process tree — possibly an `exec` child or
-//! the daemon itself): pick the source, download + verify (SHA256SUMS, `--version`
-//! probe), stage the new binary and a copy of the updater, then launch stage 2 outside the
+//! the daemon itself): pick the source, download + verify (SHA256SUMS, minisign release
+//! signature bound to asset + version — D24 —, `--version` probe), stage the new binary and a copy of the updater, then launch stage 2 outside the
 //! daemon's lifetime (Linux: a transient `systemd-run --user` unit, outside the daemon's
 //! cgroup; Windows: a process broken away from every job object, or a one-shot scheduled
 //! task). Stage 2 (`update --stage2`, hidden) stops the daemon, swaps the binary, starts it
@@ -32,9 +32,16 @@ pub struct UpdateArgs {
     /// Release tag to install [default: the newest release, pre-releases included]
     #[arg(long, value_name = "vX.Y.Z", conflicts_with = "from_file")]
     pub version: Option<String>,
-    /// Install this binary instead of downloading one (a path on the device being updated)
+    /// Install this binary instead of downloading one (a path on the device being updated).
+    /// It needs a release signature `<PATH>.minisig` next to it (Windows: also
+    /// `enishiw….exe` + its `.minisig`), unless --allow-unsigned
     #[arg(long, value_name = "PATH")]
     pub from_file: Option<PathBuf>,
+    /// With --from-file: accept a binary without a release signature (dev builds). Local
+    /// only: asks for confirmation on this device's terminal (Windows: a dialog) and is
+    /// audited; never available to a remote `-d` caller
+    #[arg(long, requires = "from_file")]
+    pub allow_unsigned: bool,
     /// Only report the installed, running and newest versions
     #[arg(long, conflicts_with_all = ["from_file", "status"])]
     pub check: bool,
@@ -275,6 +282,11 @@ pub async fn run(paths: &Paths, device: Option<String>, mut args: UpdateArgs) ->
         return stage2(paths, args).await;
     }
     if let Some(d) = device {
+        if args.allow_unsigned {
+            bail!(
+                "--allow-unsigned is local only: run it on {d} itself (it asks for confirmation there)"
+            );
+        }
         return remote(paths, d, args).await;
     }
     let m = resolve_install(args.name.as_deref())?;
@@ -501,13 +513,22 @@ async fn prepare_and_detach(
     std::fs::create_dir_all(&stage).with_context(|| format!("creating {}", stage.display()))?;
     let new_path = stage.join(NEW_EXE);
 
-    // 1. Source.
-    let (bytes, tag) = match &args.from_file {
+    // 1. Source — nothing is staged unless it is signed by the release key (or, for
+    // --from-file, explicitly allowed unsigned with local consent).
+    let (bytes, gui, tag, signed_version) = match &args.from_file {
         Some(f) => {
             let f = std::path::absolute(f)?;
-            let bytes = std::fs::read(&f).with_context(|| format!("reading {}", f.display()))?;
-            tr.st.source = format!("file {}", f.display());
-            (bytes, None)
+            let src = read_from_file(&f, args, origin, ipaths)?;
+            tr.st.source = format!(
+                "file {}{}",
+                f.display(),
+                if src.signed.is_some() {
+                    " (release signature ok)"
+                } else {
+                    " (UNSIGNED, allowed locally)"
+                }
+            );
+            (src.bytes, src.gui, None, src.signed)
         }
         None => {
             let tag = match &args.version {
@@ -518,7 +539,8 @@ async fn prepare_and_detach(
             };
             let d = fetch::download(&tag).await?;
             tr.st.source = format!("release {tag} ({})", d.url);
-            (d.bytes, Some(tag))
+            let v = tag.trim_start_matches('v').to_string();
+            (d.bytes, d.gui, Some(tag), Some(v))
         }
     };
     let sha = fetch::sha256_hex(&bytes);
@@ -530,7 +552,7 @@ async fn prepare_and_detach(
             bytes.len(),
             &sha[..16],
             if tag.is_some() {
-                " (matches SHA256SUMS)"
+                " (matches SHA256SUMS, release signature ok)"
             } else {
                 ""
             }
@@ -540,13 +562,32 @@ async fn prepare_and_detach(
         bail!("the staging file is the installed binary");
     }
     super::copy_atomic(&bytes, &new_path)?;
+    if let Some(g) = &gui {
+        let gp = super::gui_companion(&new_path).context("staging name has no companion")?;
+        super::copy_atomic(g, &gp)?;
+    }
 
-    // 2. Verify it is an enishi that runs here.
+    // 2. Verify it is an enishi that runs here, and the version the signature vouches for.
     let version = probe_version(&new_path)?;
     if let Some(tag) = &tag
         && fetch::tag_of(&version) != *tag
     {
         bail!("release {tag} contains enishi {version}");
+    }
+    if let Some(sv) = &signed_version
+        && *sv != version
+    {
+        bail!("the signature is for enishi {sv} but the binary is enishi {version}");
+    }
+    if gui.is_some() {
+        let gp = super::gui_companion(&new_path).context("staging name has no companion")?;
+        let gv = probe_version(&gp)?;
+        if gv != version {
+            bail!(
+                "{} is enishi {gv}, the CLI is enishi {version}",
+                gp.display()
+            );
+        }
     }
     tr.st.to_version = Some(version.clone());
     let installed_same = std::fs::read(&m.bin)
@@ -567,10 +608,12 @@ async fn prepare_and_detach(
     // on Windows, windowless so a scheduled task shows no console).
     let updater = stage.join(UPDATER_EXE);
     let exe = std::env::current_exe().context("cannot locate the running enishi binary")?;
-    #[allow(unused_mut)]
-    let mut me = std::fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?;
+    // Windows: the GUI-subsystem build next to it (`enishiw.exe`) when there is one.
     #[cfg(windows)]
-    super::render::pe_to_gui(&mut me)?;
+    let exe = super::gui_companion(&exe)
+        .filter(|g| g.is_file())
+        .unwrap_or(exe);
+    let me = std::fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?;
     if !super::same_file(&exe, &updater) {
         let _ = std::fs::remove_file(&updater);
         super::copy_atomic(&me, &updater)?;
@@ -606,6 +649,128 @@ async fn prepare_and_detach(
         .context("starting the detached updater")?;
     tr.phase("detached", method.clone());
     Ok(Detached::Started(method))
+}
+
+/// A `--from-file` source after its signature check.
+struct FileSource {
+    bytes: Vec<u8>,
+    gui: Option<Vec<u8>>,
+    /// The signed version; `None` = unsigned, allowed with local consent.
+    signed: Option<String>,
+}
+
+/// Read `f` (and on Windows its `enishiw…` companion) and check `<file>.minisig`: a present
+/// signature must be valid (release key, this platform's asset name); a missing one is
+/// refused unless `--allow-unsigned` was given *and* confirmed locally (design §6.5).
+fn read_from_file(f: &Path, args: &UpdateArgs, origin: &str, ipaths: &Paths) -> Result<FileSource> {
+    let mut files = vec![(f.to_path_buf(), fetch::asset_name()?)];
+    if let Some(asset) = fetch::gui_asset_name() {
+        let g = super::gui_companion(f)
+            .filter(|g| g != f && g.is_file())
+            .with_context(|| {
+                format!(
+                    "no enishiw companion next to {} (Windows needs both: enishi….exe and enishiw….exe — `cargo build` makes both; releases ship enishiw-x86_64-pc-windows-msvc.exe)",
+                    f.display()
+                )
+            })?;
+        files.push((g, asset));
+    }
+    let mut out = Vec::new();
+    let mut signed: Vec<Option<String>> = Vec::new();
+    for (p, asset) in &files {
+        let bytes = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+        let sp = super::sig::sig_path(p);
+        match std::fs::read_to_string(&sp) {
+            Ok(text) => {
+                let s = super::sig::verify(&bytes, &text, &[asset], None).with_context(|| {
+                    format!("{}: invalid release signature — refusing it", p.display())
+                })?;
+                signed.push(Some(s.version));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => signed.push(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", sp.display())),
+        }
+        out.push(bytes);
+    }
+    let signed = if signed.iter().all(Option::is_some) {
+        let v = signed[0].clone();
+        if signed.iter().any(|s| *s != v) {
+            bail!("the CLI and enishiw signatures are for different versions");
+        }
+        v
+    } else {
+        let missing: Vec<String> = files
+            .iter()
+            .zip(&signed)
+            .filter(|(_, s)| s.is_none())
+            .map(|((p, _), _)| super::sig::sig_path(p).display().to_string())
+            .collect();
+        if !args.allow_unsigned {
+            bail!(
+                "no release signature ({} not found): refusing an unsigned binary. For a dev build, run `enishi update --from-file {} --allow-unsigned` on this device (asks for local confirmation)",
+                missing.join(", "),
+                f.display()
+            );
+        }
+        confirm_unsigned(f, origin, ipaths)?;
+        None
+    };
+    let mut it = out.into_iter();
+    let bytes = it.next().expect("main file");
+    Ok(FileSource {
+        bytes,
+        gui: it.next(),
+        signed,
+    })
+}
+
+/// `--allow-unsigned`: only from a local caller, confirmed by a person on this device
+/// (Linux: `[y/N]` on the terminal; Windows: a dialog), and audited either way.
+fn confirm_unsigned(f: &Path, origin: &str, ipaths: &Paths) -> Result<()> {
+    let cmd = vec![
+        "update".to_string(),
+        "--from-file".into(),
+        f.display().to_string(),
+        "--allow-unsigned".into(),
+    ];
+    let audit = |ok: bool, why: &str| {
+        let a = enishi_core::audit::Audit::new(ipaths.dir.join(enishi_core::audit::AUDIT_FILE));
+        let detail = format!("origin {origin}, pid {}: {why}", std::process::id());
+        a.record(
+            &enishi_core::audit::Entry::update(enishi_core::audit::Direction::In, "local", &cmd)
+                .event("unsigned-update", Some(&detail))
+                .finish(None, (!ok).then_some(why), Duration::ZERO),
+        );
+    };
+    if origin != "local" {
+        audit(false, "refused: not a local caller");
+        bail!("--allow-unsigned needs a person on this device: it is refused for {origin} callers");
+    }
+    let question = format!(
+        "Install the UNSIGNED binary {} as enishi? It is not signed by the enishi release key.",
+        f.display()
+    );
+    #[cfg(windows)]
+    let answer = Some(super::platform::confirm_dialog(&question));
+    #[cfg(not(windows))]
+    let answer = crate::trust_cmd::ask_yes(&question);
+    match answer {
+        Some(true) => {
+            audit(true, "confirmed locally");
+            eprintln!("enishi: installing an UNSIGNED binary (confirmed, audited)");
+            Ok(())
+        }
+        Some(false) => {
+            audit(false, "declined");
+            bail!("unsigned binary declined; nothing installed")
+        }
+        None => {
+            audit(false, "refused: no interactive terminal to confirm");
+            bail!(
+                "--allow-unsigned needs an interactive terminal on this device to confirm; nothing installed"
+            )
+        }
+    }
 }
 
 /// Interactive local update: follow the status file until the updater finishes.
@@ -1187,6 +1352,70 @@ async fn remote(paths: &Paths, device: String, args: UpdateArgs) -> Result<ExitC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("enishi-ff-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn ipaths_in(d: &Path) -> Paths {
+        Paths::resolve(Some(&d.join("enishi.toml"))).unwrap()
+    }
+
+    /// Write `name` (+ the Windows companion) into `d`, signed or not.
+    fn put(d: &Path, name: &str, version: Option<&str>) -> PathBuf {
+        use crate::install::sig::tests::sign;
+        let mut files = vec![(d.join(name), fetch::asset_name().unwrap())];
+        if let Some(g) = fetch::gui_asset_name() {
+            files.push((crate::install::gui_companion(&d.join(name)).unwrap(), g));
+        }
+        for (p, asset) in &files {
+            std::fs::write(p, b"binary").unwrap();
+            if let Some(v) = version {
+                let s = sign(b"binary", &format!("timestamp:1 file:{asset} version:{v}"));
+                std::fs::write(crate::install::sig::sig_path(p), s).unwrap();
+            }
+        }
+        files[0].0.clone()
+    }
+
+    #[test]
+    fn from_file_needs_signature_or_local_consent() {
+        let d = scratch("sig");
+        let ip = ipaths_in(&d);
+        let args = UpdateArgs::default();
+        // Signed: accepted, the signed version is reported.
+        let f = put(&d, "enishi-new", Some("0.1.3"));
+        let src = read_from_file(&f, &args, "local", &ip).unwrap();
+        assert_eq!(src.signed.as_deref(), Some("0.1.3"));
+        assert_eq!(src.gui.is_some(), cfg!(windows));
+        // Tampered after signing: refused.
+        std::fs::write(&f, b"binarY").unwrap();
+        let e = read_from_file(&f, &args, "local", &ip).err().unwrap();
+        assert!(format!("{e:#}").contains("does not match"), "{e:#}");
+        // Unsigned: refused without --allow-unsigned.
+        let f = put(&d, "enishi-dev", None);
+        let e = read_from_file(&f, &args, "local", &ip).err().unwrap();
+        assert!(format!("{e:#}").contains("--allow-unsigned"), "{e:#}");
+        // --allow-unsigned from a peer/exec caller: refused and audited.
+        let allow = UpdateArgs {
+            allow_unsigned: true,
+            ..UpdateArgs::default()
+        };
+        let e = read_from_file(&f, &allow, "peer:evil", &ip).err().unwrap();
+        assert!(format!("{e:#}").contains("refused for peer:evil"), "{e:#}");
+        let audit = std::fs::read_to_string(d.join("audit.jsonl")).unwrap();
+        assert!(audit.contains("unsigned-update") && audit.contains("not a local caller"));
+        // Local but no terminal (cargo test has none on unix): refused, nothing staged.
+        #[cfg(unix)]
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            let e = read_from_file(&f, &allow, "local", &ip).err().unwrap();
+            assert!(format!("{e:#}").contains("interactive terminal"), "{e:#}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn status_roundtrip_and_states() {

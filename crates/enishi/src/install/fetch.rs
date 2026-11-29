@@ -1,11 +1,16 @@
 //! Release downloads for `enishi update`: the same choices as `install.sh`/`install.ps1`
 //! (newest release via `releases?per_page=1`, pre-releases included, or a pinned tag;
-//! the asset for this OS; its line of `SHA256SUMS` must match).
+//! the assets for this OS; each must match its line of `SHA256SUMS` — transport integrity —
+//! and carry a valid minisign signature by the release key bound to its name and the
+//! release version — authenticity, design D24).
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 pub const REPO: &str = "rauldev-yoru/enishi";
+
+/// The Windows GUI-subsystem daemon binary (`enishiw.exe` once installed).
+pub const WINDOWS_GUI_ASSET: &str = "enishiw-x86_64-pc-windows-msvc.exe";
 
 /// The release asset for this platform.
 pub fn asset_name() -> Result<&'static str> {
@@ -133,27 +138,79 @@ pub fn compare(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     }))
 }
 
-/// A downloaded, checksum-verified release binary.
+/// The companion GUI asset of this platform (Windows only).
+pub fn gui_asset_name() -> Option<&'static str> {
+    cfg!(windows).then_some(WINDOWS_GUI_ASSET)
+}
+
+/// A downloaded, checksum- and signature-verified release binary (plus, on Windows, the
+/// GUI-subsystem daemon binary).
 pub struct Download {
     pub url: String,
     pub bytes: Vec<u8>,
+    pub gui: Option<Vec<u8>>,
 }
 
-/// Download this platform's asset of `tag` and check it against the release's SHA256SUMS.
+/// Download this platform's assets of `tag`; each must match the release's SHA256SUMS and
+/// its `.minisig` (release key, bound to the asset name and `tag`'s version). Nothing is
+/// returned — so nothing is staged — unless every check passes.
 pub async fn download(tag: &str) -> Result<Download> {
     let asset = asset_name()?;
     let client = client()?;
     let base = format!("{}/{tag}", download_base());
-    let url = format!("{base}/{asset}");
-    let bytes = get(&client, &url).await?;
     let sums = get(&client, &format!("{base}/SHA256SUMS")).await?;
-    let want = expected_sum(&String::from_utf8_lossy(&sums), asset)
-        .with_context(|| format!("{asset} is not listed in {base}/SHA256SUMS"))?;
-    let got = sha256_hex(&bytes);
+    let sums = String::from_utf8_lossy(&sums).into_owned();
+    let one = |name: &'static str| {
+        let (client, base, sums) = (&client, &base, &sums);
+        async move {
+            let url = format!("{base}/{name}");
+            let bytes = get(client, &url).await?;
+            check_asset(
+                name,
+                &bytes,
+                sums,
+                || async {
+                    get(client, &format!("{url}.minisig")).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "{name} has no signature ({e:#}): refusing an unsigned release asset"
+                        )
+                    })
+                },
+                tag,
+            )
+            .await?;
+            Ok::<_, anyhow::Error>((url, bytes))
+        }
+    };
+    let (url, bytes) = one(asset).await?;
+    let gui = match gui_asset_name() {
+        Some(g) => Some(one(g).await?.1),
+        None => None,
+    };
+    Ok(Download { url, bytes, gui })
+}
+
+/// SHA256SUMS line, then the signature (fetched lazily) bound to `name` and `tag`.
+pub async fn check_asset<F, Fut>(
+    name: &str,
+    bytes: &[u8],
+    sums: &str,
+    fetch_sig: F,
+    tag: &str,
+) -> Result<super::sig::Signed>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    let want =
+        expected_sum(sums, name).with_context(|| format!("{name} is not listed in SHA256SUMS"))?;
+    let got = sha256_hex(bytes);
     if got != want {
-        bail!("checksum mismatch for {asset}: SHA256SUMS says {want}, downloaded {got}");
+        bail!("checksum mismatch for {name}: SHA256SUMS says {want}, downloaded {got}");
     }
-    Ok(Download { url, bytes })
+    let sig = fetch_sig().await?;
+    super::sig::verify(bytes, &String::from_utf8_lossy(&sig), &[name], Some(tag))
+        .with_context(|| format!("{name}: signature check failed — refusing to install it"))
 }
 
 /// The hash `sha256sum` printed for `asset` (`<hex>  <name>` or `<hex> *<name>`).
@@ -175,6 +232,62 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sums_for(name: &str, bytes: &[u8]) -> String {
+        format!("{}  {name}\n", sha256_hex(bytes))
+    }
+
+    async fn check(
+        name: &str,
+        bytes: &[u8],
+        sums: &str,
+        sig: Option<String>,
+        tag: &str,
+    ) -> Result<()> {
+        check_asset(
+            name,
+            bytes,
+            sums,
+            || async move { sig.map(String::into_bytes).context("HTTP 404") },
+            tag,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn release_asset_needs_matching_sum_and_signature() {
+        use crate::install::sig::tests::sign;
+        let a = "enishi-x86_64-unknown-linux-gnu";
+        let good = b"good enishi 0.1.3".to_vec();
+        let sig = sign(&good, &format!("timestamp:1 file:{a} version:0.1.3"));
+        check(a, &good, &sums_for(a, &good), Some(sig.clone()), "v0.1.3")
+            .await
+            .unwrap();
+
+        // The red-team vector: a tampered asset whose SHA256SUMS line was replaced too
+        // (same release, same attacker) — the checksum passes, the signature does not.
+        let evil = b"evil enishi 0.1.3".to_vec();
+        let e = check(a, &evil, &sums_for(a, &evil), Some(sig.clone()), "v0.1.3")
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("does not match"), "{e:#}");
+        // Missing signature.
+        let e = check(a, &good, &sums_for(a, &good), None, "v0.1.3")
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("404"), "{e:#}");
+        // Signature of an older release served under a newer tag.
+        let e = check(a, &good, &sums_for(a, &good), Some(sig), "v0.1.4")
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("downgrade"), "{e:#}");
+        // Checksum mismatch is still caught first.
+        let e = check(a, &good, &sums_for(a, b"x"), None, "v0.1.3")
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("checksum mismatch"), "{e:#}");
+    }
 
     #[test]
     fn version_precedence() {

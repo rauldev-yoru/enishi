@@ -19,7 +19,7 @@ use super::{
 };
 
 pub const CLI_EXE: &str = "enishi.exe";
-/// The same binary with the GUI subsystem bit (no console window): what the task runs.
+/// The GUI-subsystem build of the same program (no console window): what the task runs.
 pub const DAEMON_EXE: &str = "enishiw.exe";
 const MARKER: &str = "Written by `enishi install`";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -103,7 +103,23 @@ pub fn install(ctx: &Ctx, args: &InstallArgs, previous: Option<&Manifest>) -> Re
         println!("stopped the running daemon ({killed} process)");
     }
 
-    // 2. Binaries: the CLI copy and the windowless daemon copy.
+    // 2. Binaries: the CLI and the windowless daemon, both built by CI (D24: the daemon is
+    // the GUI-subsystem `enishiw` binary that sits next to the CLI — no local patching).
+    let gui_src = super::gui_companion(&ctx.current_exe)
+        .filter(|g| *g != ctx.current_exe)
+        .with_context(|| {
+            format!(
+                "run install from the console binary enishi….exe, not {}",
+                ctx.current_exe.display()
+            )
+        })?;
+    if !gui_src.is_file() {
+        bail!(
+            "{} is missing: the windowless daemon binary must sit next to {} (release asset enishiw-x86_64-pc-windows-msvc.exe; `cargo build` makes target\\…\\enishiw.exe)",
+            gui_src.display(),
+            ctx.current_exe.display()
+        );
+    }
     let bytes = std::fs::read(&ctx.current_exe)
         .with_context(|| format!("reading {}", ctx.current_exe.display()))?;
     if same_file(&ctx.current_exe, &cli) {
@@ -117,10 +133,14 @@ pub fn install(ctx: &Ctx, args: &InstallArgs, previous: Option<&Manifest>) -> Re
             if upgrading { "replaced" } else { "installed" }
         );
     }
-    let mut gui = bytes;
-    render::pe_to_gui(&mut gui)?;
-    place(&gui, &daemon)?;
-    println!("daemon: {} (no console window)", daemon.display());
+    if same_file(&gui_src, &daemon) {
+        println!("daemon: {} (already in place)", daemon.display());
+    } else {
+        let gui =
+            std::fs::read(&gui_src).with_context(|| format!("reading {}", gui_src.display()))?;
+        place(&gui, &daemon)?;
+        println!("daemon: {} (no console window)", daemon.display());
+    }
 
     // 3. User PATH.
     let added_now = path_add(&prefix)?;
@@ -1171,4 +1191,26 @@ fn spawn_breakaway(exe: &Path, args: &[String]) -> Result<()> {
         CloseHandle(pi.hProcess);
     }
     Ok(())
+}
+
+/// A Yes/No message box on this desktop (default No); `true` = Yes. Used for
+/// `update --allow-unsigned` (design §6.5).
+pub fn confirm_dialog(text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    let (t, c) = (
+        wide(OsStr::new(text)),
+        wide(OsStr::new("enishi — install an unsigned binary?")),
+    );
+    // SAFETY: NUL-terminated UTF-16 buffers that outlive the call; no owner window.
+    let r = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            t.as_ptr(),
+            c.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    r == IDYES
 }

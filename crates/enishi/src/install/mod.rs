@@ -19,6 +19,10 @@ pub mod fetch;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", windows))]
+pub mod release_key;
+#[cfg(any(target_os = "linux", windows))]
+pub mod sig;
+#[cfg(any(target_os = "linux", windows))]
 pub mod update;
 // Pure generators and decisions for every platform (tested everywhere); each OS uses its
 // half.
@@ -230,6 +234,7 @@ pub async fn install(paths: &Paths, args: InstallArgs) -> Result<ExitCode> {
             current_exe,
             listen_port,
         };
+        check_own_signature(&ctx.current_exe)?;
         let previous = Manifest::load(&args.name)?;
         // From inside the installed daemon (an `exec` child) stopping it would kill this
         // process mid-way (bug #11): hand over to the detached updater.
@@ -257,6 +262,54 @@ pub async fn install(paths: &Paths, args: InstallArgs) -> Result<ExitCode> {
             ExitCode::FAILURE
         })
     }
+}
+
+/// Windows companion of a binary: the GUI-subsystem daemon `enishiw…` next to the CLI
+/// `enishi…` (`enishi.exe` → `enishiw.exe`, `enishi-x86_64-pc-windows-msvc.exe` →
+/// `enishiw-x86_64-pc-windows-msvc.exe`, `enishi-new.exe` → `enishiw-new.exe`). A path that
+/// already names an `enishiw…` file is its own companion.
+pub fn gui_companion(p: &Path) -> Option<PathBuf> {
+    let name = p.file_name()?.to_str()?;
+    if name.starts_with("enishiw") {
+        return Some(p.to_path_buf());
+    }
+    let i = name.find("enishi")?;
+    Some(p.with_file_name(format!("{}enishiw{}", &name[..i], &name[i + 6..])))
+}
+
+/// `enishi install` installs the binary the user ran (and, on Windows, the `enishiw.exe`
+/// next to it). When a `.minisig` sits next to them — the installers download it — it must
+/// be a valid release signature for this version; without one the binary is installed as
+/// is (the user chose to run it; design §6.5).
+#[cfg(any(target_os = "linux", windows))]
+fn check_own_signature(exe: &Path) -> Result<()> {
+    let mut files = vec![(exe.to_path_buf(), fetch::asset_name()?)];
+    if let (Some(g), Some(asset)) = (gui_companion(exe), fetch::gui_asset_name())
+        && g != exe
+    {
+        files.push((g, asset));
+    }
+    for (f, asset) in files {
+        let sp = sig::sig_path(&f);
+        match std::fs::read_to_string(&sp) {
+            Ok(text) => {
+                let bytes =
+                    std::fs::read(&f).with_context(|| format!("reading {}", f.display()))?;
+                sig::verify(&bytes, &text, &[asset], Some(env!("CARGO_PKG_VERSION")))
+                    .with_context(|| {
+                        format!(
+                            "{}: invalid release signature {}",
+                            f.display(),
+                            sp.display()
+                        )
+                    })?;
+                println!("signature: {} verified (enishi release key)", f.display());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", sp.display())),
+        }
+    }
+    Ok(())
 }
 
 /// Restart the installed daemon (bug #12): Linux `systemctl --user restart`; Windows
@@ -525,6 +578,21 @@ pub fn run_cmd(cmd: &mut std::process::Command) -> Result<String> {
 mod tests {
     use super::*;
     use enishi_core::paths::CONFIG_FILE;
+
+    #[test]
+    fn gui_companions() {
+        let c = |p: &str| gui_companion(Path::new(p)).map(|p| p.file_name().unwrap().to_owned());
+        assert_eq!(c("/x/enishi.exe").unwrap(), "enishiw.exe");
+        assert_eq!(c("/x/enishiw.exe").unwrap(), "enishiw.exe");
+        assert_eq!(c("enishi-new.exe").unwrap(), "enishiw-new.exe");
+        assert_eq!(
+            c("/t/enishi-x86_64-pc-windows-msvc.exe").unwrap(),
+            "enishiw-x86_64-pc-windows-msvc.exe"
+        );
+        assert!(c("/x/setup.exe").is_none());
+        let p = gui_companion(Path::new("/a/b/enishi")).unwrap();
+        assert_eq!(p.parent(), Some(Path::new("/a/b")));
+    }
 
     #[test]
     fn names() {
