@@ -1544,25 +1544,6 @@ async fn watch_clock(sh: Arc<Shared>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rate_limit_once_per_interval_per_key() {
-        let rl = RateLimit::new(Duration::from_secs(60));
-        let t = Instant::now();
-        assert!(rl.allow(1, t));
-        assert!(!rl.allow(1, t + Duration::from_secs(1)));
-        assert!(
-            rl.allow(2, t + Duration::from_secs(1)),
-            "other key unaffected"
-        );
-        assert!(!rl.allow(1, t + Duration::from_secs(59)));
-        assert!(rl.allow(1, t + Duration::from_secs(61)));
-    }
-}
-
 /// A Yes/No message box in the user's session (design D20); `true` = Yes.
 #[cfg(windows)]
 fn dialog(text: &str) -> bool {
@@ -1585,4 +1566,23 @@ fn dialog(text: &str) -> bool {
         )
     };
     r == IDYES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_once_per_interval_per_key() {
+        let rl = RateLimit::new(Duration::from_secs(60));
+        let t = Instant::now();
+        assert!(rl.allow(1, t));
+        assert!(!rl.allow(1, t + Duration::from_secs(1)));
+        assert!(
+            rl.allow(2, t + Duration::from_secs(1)),
+            "other key unaffected"
+        );
+        assert!(!rl.allow(1, t + Duration::from_secs(59)));
+        assert!(rl.allow(1, t + Duration::from_secs(61)));
+    }
 }
