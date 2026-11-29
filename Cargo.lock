@@ -714,7 +714,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "enishi"
-version = "0.1.2"
+version = "0.1.3-rc.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "enishi-core"
-version = "0.1.2"
+version = "0.1.3-rc.1"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "enishi-mcp"
-version = "0.1.2"
+version = "0.1.3-rc.1"
 dependencies = [
  "anyhow",
  "enishi-core",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "enishi-proto"
-version = "0.1.2"
+version = "0.1.3-rc.1"
 dependencies = [
  "postcard",
  "serde",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "enishi-sign"
-version = "0.1.2"
+version = "0.1.3-rc.1"
 dependencies = [
  "anyhow",
  "minisign",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "enishi-svc"
-version = "0.1.2"
+version = "0.1.3-rc.1"
 dependencies = [
  "enishi-proto",
  "libc",
