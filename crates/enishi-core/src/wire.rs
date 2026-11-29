@@ -69,6 +69,31 @@ mod tests {
         w.await.unwrap();
     }
 
+    /// Red-team frame (0.1.2 crash): `Resumable` nested far beyond any stack, sent as a
+    /// session header (stream/1) and inside an IPC `Open`. Must be a plain decode error.
+    #[tokio::test]
+    async fn deeply_nested_headers_are_refused_not_a_stack_overflow() {
+        use enishi_proto::SessionKind;
+        for (prefix, depth) in [
+            (vec![], 10_000usize),
+            (vec![7u8, 0], 10_000),
+            (vec![], 900_000),
+        ] {
+            let mut body = prefix.clone();
+            body.extend(std::iter::repeat_n(4u8, depth));
+            body.extend_from_slice(&[1, 1, b'x', 0]);
+            let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+            bytes.extend_from_slice(&body);
+            let (mut a, mut b) = tokio::io::duplex(1 << 21);
+            a.write_all(&bytes).await.unwrap();
+            if prefix.is_empty() {
+                assert!(read_frame::<_, SessionKind>(&mut b).await.is_err());
+            } else {
+                assert!(read_frame::<_, IpcRequest>(&mut b).await.is_err());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn eof_mid_frame_is_error() {
         let (mut a, mut b) = tokio::io::duplex(64);
