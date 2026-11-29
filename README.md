@@ -31,8 +31,9 @@ daemon runs in the user's session (not session 0), so UI-capable tools work.
 
 ## Install
 
-Per user, no admin rights. One command downloads the latest release, verifies its checksum and
-runs `enishi install` (binary on your PATH + autostart + daemon started):
+Per user, no admin rights. One command downloads the latest release with its signatures,
+verifies the checksum and runs `enishi install`, which checks the minisign signature (binary on
+your PATH + autostart + daemon started):
 
 ```bash
 # Linux (x86_64)
@@ -47,16 +48,30 @@ powershell -NoProfile -c "irm https://raw.githubusercontent.com/rauldev-yoru/eni
 ```
 
 Pin a version with `ENISHI_VERSION=v0.1.0`. Prefer to do it by hand? Download the binary for your
-OS from [Releases](https://github.com/rauldev-yoru/enishi/releases), check it against
-`SHA256SUMS`, and run it with `install`. Or build it: `cargo build --release -p enishi`.
+OS (Windows: also `enishiw-x86_64-pc-windows-msvc.exe`, into the same folder) and its `.minisig`
+from [Releases](https://github.com/rauldev-yoru/enishi/releases), verify it and run it with
+`install`. Or build it: `cargo build --release -p enishi` (builds `enishi` and `enishiw`).
+
+Release signing key ([minisign](https://jedisct1.github.io/minisign/), also compiled into enishi):
+
+```
+RWQuJJSeRb5Gq8KjiXLc45qe1mo2fGgjTDJNcZj0yHBBZ0EdmvvG/tcH
+```
+
+```bash
+minisign -Vm enishi-x86_64-unknown-linux-gnu -P RWQuJJSeRb5Gq8KjiXLc45qe1mo2fGgjTDJNcZj0yHBBZ0EdmvvG/tcH
+```
 
 ```bash
 enishi status
 enishi logs -f          # the daemon's log
 ```
 
-(The checksum guards against a corrupted or swapped download; it comes from the same release,
-so it is not a signature.)
+(`SHA256SUMS` only guards against a corrupted download. Authenticity comes from the
+signatures: since 0.1.3 every `enishi update` refuses an asset that is not signed by the key
+above for that exact file and version. The very first download is the exception — its trust
+rests on GitHub + TLS unless you verify it with `minisign` yourself; `install.sh` does when
+`minisign` is installed.)
 
 What `install` does:
 
@@ -79,7 +94,10 @@ What `install` does:
   still works.
 
 **Updating:** `enishi update` installs the newest release (`--version vX.Y.Z` to pin one,
-`--from-file PATH` for a binary you already have, `--check` to only compare versions). A
+`--from-file PATH` for a binary you already have — it needs `PATH.minisig` next to it, or
+`--allow-unsigned`, which asks for confirmation on that device and is never accepted from
+another device — `--check` to only compare versions). Every download must be signed by the
+release key for that file and version. A
 detached updater stops the daemon, swaps the binary, starts it again and checks it answers
 with the new version — if anything fails after the stop it puts the old binary back and
 restarts it, so a device is never left without its daemon. From another device:
@@ -203,6 +221,9 @@ every TCP connection is a stream inside the one encrypted link. Forwards can als
 - The local daemon only takes commands from the enishi executable with a per-start token, and
   logs which process asked.
 - Every session is written to a local audit log (`audit.jsonl`).
+- Releases are signed (minisign); `update` only installs assets signed by the release key
+  compiled into enishi (see Install). Windows' windowless `enishiw.exe` is built by CI, not
+  patched on your machine.
 
 ## Measured (Linux server ↔ Windows 11, LAN)
 

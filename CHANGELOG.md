@@ -4,6 +4,34 @@ All notable changes to enishi are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] — 0.1.3
+
+### Security
+
+- **Signed releases (D24).** Every release asset is signed with minisign in CI; `enishi
+  update` (newest / `--version`) refuses an asset unless its `.minisig` verifies with the
+  release public key compiled into enishi (`RWQuJJSeRb5Gq8KjiXLc45qe1mo2fGgjTDJNcZj0yHBBZ0EdmvvG/tcH`)
+  and its trusted comment names that asset and version (no downgrade / cross-platform
+  swaps). `SHA256SUMS` stays as transport integrity. Before, a tampered asset with a
+  rewritten `SHA256SUMS` was installed.
+- `update --from-file PATH` needs `PATH.minisig` (Windows: also the `enishiw` companion's);
+  `--allow-unsigned` installs a dev build only after a local confirmation (terminal prompt /
+  Windows dialog), is refused for remote (`-d`, peer) and `exec` callers, and is audited.
+- `enishi install` verifies a `.minisig` found next to the binary (the installers download
+  it) and refuses a bad one.
+
+### Changed
+
+- **Windows: `enishiw.exe` is built by CI** (second bin target with the GUI subsystem) and
+  published as `enishiw-x86_64-pc-windows-msvc.exe`, signed and in `SHA256SUMS`; `install`
+  takes the `enishiw…exe` next to the CLI instead of patching the PE header locally (one
+  stable, reputable hash instead of one per device). `install` refuses without it
+  (`cargo build` produces both).
+- `install.sh` / `install.ps1` download the signatures (and `enishiw` on Windows);
+  `install.sh` verifies with `minisign` when available. The first download's trust root is
+  still GitHub + TLS (documented in design §6.5).
+- New workspace tool `enishi-sign` (keygen/sign; CI and tests only).
+
 ## [0.1.2] — 2026-11-16
 
 ### Fixed

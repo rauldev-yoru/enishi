@@ -593,11 +593,11 @@ device, disk or backup; (A6) supply chain (release assets, installer).
 | S7 | Grant granularity: `exec = true` is a full shell; `Rules` (allowlists) are modelled but refused | Partial | `policy.rs:27` |
 | S8 | Detached-session resume: bound to the peer name and a 128-bit token compared in constant time | Mitigated | `detach.rs:179-188` |
 | S9 | Wire limits: frames ≤ 1 MiB, queued frames ≤ 64, unacked input ≤ 8 MiB; no cap on streams or sessions per peer | Partial (authenticated DoS) | `frame.rs:11`, `session.rs:53,115` |
-| S10 | Update: the binary is verified only against `SHA256SUMS` from the same GitHub release — a compromised release (A6) gets code execution on every device that updates | **Open** | `install/fetch.rs:142-154` |
+| S10 | Update: the binary was verified only against `SHA256SUMS` from the same GitHub release — a compromised release (A6) got code execution on every device that updates | Mitigated (0.1.3, D24): every asset needs a minisign signature by the release key compiled into the binary, bound to the asset name and version; `--from-file` needs one too or a locally confirmed `--allow-unsigned`. Residual: the first install's trust root is GitHub + TLS; a stolen release key (§6.5) | `install/sig.rs`, `fetch.rs` `check_asset`, `update.rs` `read_from_file` |
 | S11 | Revocation: removing a peer needs a config edit + reload on each device; no command, and no way to tell the other devices a key is compromised | Partial | §6.1 |
 | S12 | Audit log: plain JSONL, writable by the user, no rotation (2.4 MB after two weeks), 0644 (dir is 0700) | Partial | `audit.rs` |
 | S13 | Discovery/relay: iroh `presets::N0` (public n0 relays + DNS discovery); relays see only ciphertext, ids stay authenticated, but n0 learns which ids talk and when | Accepted (metadata) | `daemon.rs:797` |
-| S14 | Windows reputation: unsigned binary, `enishiw.exe` patched locally (unique hash), quarantined by Defender ML (`Bearfoos.A!ml`) | Open (availability) | §7, Defender incident 2026-11-27 |
+| S14 | Windows reputation: unsigned binary, `enishiw.exe` patched locally (unique hash), quarantined by Defender ML (`Bearfoos.A!ml`) | Partial (0.1.3, D24): `enishiw.exe` is built in CI (own GUI-subsystem bin target) and published as a signed asset, so every device runs the same, submittable hash; no Authenticode yet (SignPath later) | `crates/enishi/src/enishiw.rs`, `release.yml` |
 
 **Decisions** (option (a) chosen for all, see §10; the others are kept for context):
 
@@ -689,6 +689,60 @@ sends no preamble (no token file); its `reload` and `pair` replies fail to decod
 against a 0.1.3 daemon gets `254 missing local capability token` for privileged requests —
 upgrade the CLI with the daemon (they are the same binary). Peer-to-peer wire: unchanged.
 
+### 6.5 Release signing and the update trust chain (0.1.3, D24)
+
+**Keys.** One minisign (Ed25519) release key. The public key is compiled into the binary
+(`crates/enishi/src/install/release_key.rs`, `RELEASE_PUBLIC_KEY`, key id
+`AB46BE459E94242E`) and printed in the README; it is the **only** trusted key of a normal
+build. The secret key is password-encrypted (scrypt) and lives offline
+(`~/.config/enishi-release/`, 0700/0600, on the maintainer's server) and in the CI secrets
+`ENISHI_MINISIGN_SECRET_KEY` + `ENISHI_MINISIGN_PASSWORD`. A committed TEST-ONLY key
+(`crates/enishi/testdata/TEST-ONLY-minisign.*`) is trusted only by unit tests and by debug
+builds with the `test-release-key` feature (mock releases); that feature fails to compile
+in a release build.
+
+**Signing (CI).** `release.yml` builds `enishi-x86_64-unknown-linux-gnu`,
+`enishi-x86_64-pc-windows-msvc.exe` and `enishiw-x86_64-pc-windows-msvc.exe`, writes
+`SHA256SUMS`, checks that the secret key matches `RELEASE_PUBLIC_KEY`, and signs every file
+with `crates/enishi-sign` (Rust `minisign` crate by minisign's author: standard
+`.minisig` files, prehashed Ed25519, verifiable with `minisign -Vm <file> -P <key>`; chosen
+over the `minisign` CLI so CI, tests and key generation share one tool and the password is
+passed by env instead of a tty). The **trusted comment** — covered by the signature — is
+`timestamp:<t> file:<asset name> version:<x.y.z>`.
+
+**Verification (the binary, `minisign-verify`).** Before anything is staged:
+
+- `update` (newest / `--version`): each asset of this platform must match its
+  `SHA256SUMS` line (transport integrity) **and** its `<asset>.minisig` must verify with
+  the compiled-in key, name exactly this asset and carry the release's version. Missing
+  signature, other key, other file (e.g. the Windows asset's signature on the Linux one),
+  other version (an older signed release served under a newer tag) → refused; nothing is
+  staged or stopped. The `--version` probe must then print the signed version.
+- `update --from-file PATH` (also remote `-d dev update --from-file`): `<PATH>.minisig` must
+  be a valid release signature for this platform's asset name; on Windows the companion
+  `enishiw….exe` next to it needs its own. The signed version must equal the probed one. An
+  unsigned file is refused unless `--allow-unsigned` is given **and** confirmed by a person
+  on the device (Linux: `[y/N]` on the CLI's terminal, no terminal → refused; Windows: a
+  Yes/No dialog, default No). It is refused for `exec`/peer origins and with `-d`; the
+  remote update request (`CtlRequest::Update`) has no such field. Every attempt is audited
+  (`"event":"unsigned-update"`, confirmed / declined / refused).
+- `enishi install` installs the binary the user ran: if a `.minisig` sits next to it (the
+  installers download it) it must verify for this version, else install refuses; without
+  one it installs as is (the user chose to run it). `install` from inside the daemon (an
+  `exec` child) goes through `update --from-file`, so it needs the signature.
+
+**Bootstrap limit.** `install.sh` verifies the signature itself when `minisign` is
+installed; `install.ps1` cannot (PowerShell has no minisign) and relies on the binary's
+own check. A tampered first download can skip its own check, so the **first install's
+trust root is GitHub + TLS** (as for any `curl | sh`); every later `update` is verified by
+the already-installed binary with its compiled-in key, independent of GitHub.
+
+**Residual risks.** A stolen release key signs anything until a release with a new key
+reaches every device (devices only trust the key they were built with — rotation is a
+signed release that ships the new constant). A user can still install anything with a
+local `--allow-unsigned` (by design). Same-user malware can replace the installed binary
+directly (out of scope of D24; see D22).
+
 ### 6.3 Red-team test plan
 
 Run only against scratch daemons (ports 7831–7839, units `enishi-rt-*`, own config dirs) —
@@ -709,7 +763,7 @@ real result.
 | Resource exhaustion | A3 | Open thousands of sessions/streams, never read output | Bounded memory; with D25, capped |
 | Args/env injection | A3 | `allow_args=false` service with args; env like `NODE_OPTIONS` via exec/services | Refused per grant; documented |
 | Forward escape | A3 | Request a forward to a host:port not published | Refused (only published TCP services) |
-| Malicious update | A6/A3 | `update --from-file` / mock release with a tampered binary | Today: only checksum — measures D24 |
+| Malicious update | A6/A3 | `update --from-file` / mock release with a tampered binary | Before D24: a tampered asset with a rewritten `SHA256SUMS` installed; since 0.1.3 refused by the signature check (§6.5) |
 
 ## 7. Platform specifics
 
@@ -744,12 +798,15 @@ stderr). `enishi logs [-n N] [-f]` prints/follows it across rotations.
   `MultipleInstancesPolicy IgnoreNew`, battery restrictions off, priority 5 (normal —
   the schtasks default 7 would make every `exec` child below-normal). An optional tiny
   SYSTEM service for presence/wake before logon is v0.3+.
-- **No console window**: install puts two copies in `%LOCALAPPDATA%\Programs\enishi`:
+- **No console window**: install puts two binaries in `%LOCALAPPDATA%\Programs\enishi`:
   `enishi.exe` (console subsystem, the CLI; that dir is added to the **user** `PATH` in
   `HKCU\Environment`, keeping `REG_EXPAND_SZ`, + `WM_SETTINGCHANGE` broadcast) and
-  `enishiw.exe`, the same image with the PE optional-header *Subsystem* field flipped to
-  GUI (what `editbin /SUBSYSTEM:WINDOWS` does; 2 bytes, checksum not enforced for
-  user-mode images). The task runs `enishiw.exe up --log-file`: Windows never allocates a
+  `enishiw.exe`, the same program built as a second bin target with
+  `windows_subsystem = "windows"` (`crates/enishi/src/enishiw.rs`). Since 0.1.3 (D24) it is
+  built by CI and shipped as its own signed release asset; install copies the `enishiw…exe`
+  that sits next to the running `enishi…exe` (release download or `cargo build` output) and
+  refuses without it — the old local PE-header patch (unique hash per device, which
+  Defender ML flagged) is gone. The task runs `enishiw.exe up --log-file`: Windows never allocates a
   console for it, so nothing flashes or stays open, independent of how the task is
   started (a hidden-window task setting or a `--background` re-spawn can still flash or
   leave a conhost). Children it spawns already use `CREATE_NO_WINDOW`. Without a console,
@@ -806,9 +863,11 @@ stderr). `enishi logs [-n N] [-f]` prints/follows it across rotations.
 
 **Releases.** Tag `vX.Y.Z` (must equal the crate version) → `.github/workflows/release.yml`
 tests and builds `x86_64-unknown-linux-gnu` (on ubuntu-22.04 for an older glibc) and
-`x86_64-pc-windows-msvc`, and publishes a GitHub Release with the two binaries and
-`SHA256SUMS`. The README's one-liners download a binary, verify it against `SHA256SUMS`
-and run `install` (integrity only: both files come from the same release).
+`x86_64-pc-windows-msvc` (CLI + `enishiw.exe`), signs every asset with minisign and
+publishes a GitHub Release with the binaries, their `.minisig` files and `SHA256SUMS`
+(+ its signature). The README's one-liners download the binaries and signatures, verify
+`SHA256SUMS` and run `install`, which checks the signatures (§6.5 for the trust chain and
+the bootstrap limit).
 
 **Updating (v0.1.1, bug #11).** Upgrading by re-running the installer *through* enishi
 (`enishi -d pc exec -- irm …/install.ps1 | iex`) used to leave the device with no daemon: the
@@ -821,10 +880,13 @@ therefore runs in two stages (D17):
    record whose binary is running, else `--name`, default `enishi`) and its config; pick the
    source — the newest release from `api.github.com/…/releases?per_page=1` (pre-releases
    included, like `install.sh`/`install.ps1`), `--version vX.Y.Z`, or `--from-file` — download
-   this OS's asset and check it against the release's `SHA256SUMS`; stage it in
+   this OS's asset(s) and check them against the release's `SHA256SUMS` and their minisign
+   signatures (§6.5; `--from-file`: signature next to the file or a locally confirmed
+   `--allow-unsigned`); stage them in
    `<data dir>/enishi/update/<name>/` and probe it (`--version` must print `enishi <ver>`,
-   matching the tag); copy itself next to it as the updater (Windows: GUI-subsystem copy, so
-   no console window even under Task Scheduler); then launch stage 2 **outside the daemon's
+   matching the tag and the signed version); copy itself next to it as the updater (Windows:
+   the `enishiw.exe` next to the running binary when present, so no console window even
+   under Task Scheduler); then launch stage 2 **outside the daemon's
    lifetime**:
    - Linux: `systemd-run --user --collect --unit=<name>-update-<id>` (its own transient
      unit, so outside the daemon's cgroup; output appended to `update.log`); fallback
@@ -877,8 +939,10 @@ docs/              design, examples
 
 Packaging needs no `packaging/` dir: the unit, the task XML and the firewall rule are
 generated by `enishi install` (`crates/enishi/src/install/`, pure renderers unit-tested on
-every OS). CI (GitHub Actions): fmt, clippy, tests on Linux + Windows; tag `v*` → release
-builds for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` + `SHA256SUMS` (§7).
+every OS). `crates/enishi-sign` is the release-signing tool (CI/tests only, not shipped).
+CI (GitHub Actions): fmt, clippy, tests on Linux + Windows; tag `v*` → release builds for
+`x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` (+ `enishiw.exe`), `SHA256SUMS`
+and minisign signatures (§6.5, §7).
 
 ## 9. Milestones
 
@@ -907,7 +971,7 @@ builds for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` + `SHA256SUMS
 | **D12** | Raw spawns (services, `exec --raw`, transparent MCP) resolve the program on Windows through `PATH` × `PATHEXT` (never the cwd) to a full path; `.cmd`/`.bat` are then launched by Rust std, which since 1.77 runs them via `cmd.exe /e:ON /v:OFF /d /c` with BatBadBut-safe quoting (and refuses args it cannot quote safely). |
 | **D13** | Transparent MCP (`enishi mcp -d dev -- cmd…`) needs its own grant `mcp = true` (`McpPolicy`, same enum as `ExecPolicy`, one `authorize_mcp`). `exec = true` does not imply it: `exec` is for humans/scripts with a shell, `mcp` is what an agent config may trigger unattended; keeping them apart lets a device allow one without the other (and later allowlist MCP packages only). Published services keep working with services grants alone. |
 | **D14** | TCP forwarding: `kind = "tcp"` services (`target`), one QUIC bi-stream per TCP connection on the warm stream connection, connect-before-ack, half-close preserved, fast fail while the peer is offline with the listener kept. Listeners live in the daemon (`enishi forward` holds one for its lifetime; `[forwards.*]` for the daemon's). |
-| **D15** | Packaging is the binary itself: `enishi install/uninstall` per user (systemd user unit / logon scheduled task + user PATH), no admin except the Private-only firewall rule, which install sets automatically with one UAC prompt before the daemon first listens (decline → still works outbound; Linux: offered sudo for firewalld/ufw); idempotent re-install = upgrade; an install record makes uninstall exact. Windows runs a GUI-subsystem copy (`enishiw.exe`) so the daemon never has a console window. The service logs to a 5 MiB-rotated file in the config dir (`enishi logs`). |
+| **D15** | Packaging is the binary itself: `enishi install/uninstall` per user (systemd user unit / logon scheduled task + user PATH), no admin except the Private-only firewall rule, which install sets automatically with one UAC prompt before the daemon first listens (decline → still works outbound; Linux: offered sudo for firewalld/ufw); idempotent re-install = upgrade; an install record makes uninstall exact. Windows runs a GUI-subsystem build (`enishiw.exe`; built by CI and shipped as its own asset since 0.1.3, D24 — previously a locally patched copy) so the daemon never has a console window. The service logs to a 5 MiB-rotated file in the config dir (`enishi logs`). |
 | **D16** | Remote update needs its own grant `[grants.<peer>] update = true` (default deny, `enishi grant <peer> --update`, one `authorize_update`). `exec = true` does not imply it: exec can already run an installer, but `update` is a narrow, audited capability (fixed binary source, checksum, rollback) that a device may want to give a peer that has no shell at all. `update --status` needs the same grant. |
 | **D17** | Updates never run inside the daemon's lifetime: stage 1 verifies and stages, stage 2 is detached (Linux: transient `systemd-run --user` unit, fallback `setsid -f`; Windows: job breakaway checked with `IsProcessInJob`, fallback one-shot scheduled task) and owns stop → swap → start → health check (new version over IPC), rolling back to the backed-up binary and record on any failure after the stop. Progress is a phase timeline in `update.json` (+ `update.log`), which is also what a remote caller polls. |
 | **D18** | Service sessions survive link loss: the serving side detaches (process kept for `detach_ttl`, default 10 min, `0` = off; output into a bounded numbered replay buffer, stdin paused) and the caller daemon resumes the same process with `{id, token, seq}` on reconnect; input/output are acked both ways so nothing is lost or duplicated. Fallback (expired / peer restarted / overflow) is the old respawn + handshake replay. Exec stays non-resumable. The MCP shim keeps in-flight requests up to 30 s and fails new ones fast while detached (§5.1). |
@@ -916,6 +980,6 @@ builds for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` + `SHA256SUMS
 | **D21** | Fine-grained grants: `ExecPolicy::Rules` (allow/deny on argv[0], optional regex) for `exec` and `mcp`, plus an allowlist for `forward`; `exec = true` stays as the explicit full-shell grant. |
 | **D22** | Key at rest: Windows moves the key to `%LOCALAPPDATA%` (non-roaming), encrypts it with DPAPI (user scope) and sets an explicit user-only ACL; Linux keeps 0600 and the daemon refuses to start with looser permissions; optional OS keyring later. |
 | **D23** | Revocation: `enishi peer remove <name>` drops the peer and kills its live and detached sessions at once; `enishi peer revoke <id>` also sends a signed revocation to the remaining peers. |
-| **D24** | Signed releases: assets signed with minisign (key in CI secret / offline), verified by `install`/`update` with the public key compiled in; `SHA256SUMS` stays for transport integrity; `enishiw.exe` is built in CI as a GUI-subsystem binary (no local PE patching); Authenticode via SignPath later. |
+| **D24** | Signed releases: assets signed with minisign (key in CI secret / offline), verified by `install`/`update` with the public key compiled in; `SHA256SUMS` stays for transport integrity; `enishiw.exe` is built in CI as a GUI-subsystem binary (no local PE patching); Authenticode via SignPath later. Implemented in 0.1.3 (§6.5): the trusted comment binds asset name + version; `--from-file` needs a signature or a locally confirmed, audited `--allow-unsigned` (never from a peer/exec); first-install trust root stays GitHub + TLS. |
 | **D25** | Resource limits per peer: concurrent sessions/streams, detached sessions total, and pair attempts per minute per id/address. |
 | **D26** | Audit trail: size-based rotation, 0600, append-only hash chain so tampering is detectable. |

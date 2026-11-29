@@ -3,6 +3,11 @@
 # From cmd:  powershell -NoProfile -c "irm https://raw.githubusercontent.com/rauldev-yoru/enishi/main/install.ps1 | iex"
 # Env: $env:ENISHI_VERSION = 'v0.1.0' to pin a release (default: newest, pre-releases included).
 #      $env:ENISHI_INSTALL_ARGS = '--no-firewall' to pass extra args to `enishi install`.
+# Trust: both binaries (enishi.exe, the CLI; enishiw.exe, the windowless daemon) are checked
+# against SHA256SUMS and downloaded with their minisign signatures, which `enishi install`
+# verifies with the release key compiled into it (key + file name + version). PowerShell has
+# no minisign: trust in this FIRST download rests on GitHub + TLS (a tampered binary could
+# skip its own check); every later `enishi update` verifies signatures before installing.
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -25,16 +30,32 @@
     $dir = Join-Path $env:TEMP ("enishi-install-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir | Out-Null
     try {
-        $exe  = Join-Path $dir 'enishi-setup.exe'
+        $assets = @($asset, 'enishiw-x86_64-pc-windows-msvc.exe')
         $sums = Join-Path $dir 'SHA256SUMS'
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $exe
         Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
-        $line = Get-Content $sums | Where-Object { $_ -match " \*?$([regex]::Escape($asset))$" } | Select-Object -First 1
-        if (-not $line) { throw "enishi: $asset not listed in SHA256SUMS" }
-        $want = ($line -split '\s+')[0].ToLower()
-        $got  = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
-        if ($want -ne $got) { throw "enishi: checksum mismatch for $asset" }
-        Write-Host 'enishi-install: checksum ok'
+        foreach ($a in $assets) {
+            $file = Join-Path $dir $a
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri "$base/$a" -OutFile $file
+            } catch {
+                # Releases before v0.1.3 had no enishiw asset (install made it locally).
+                if ($a -ne $asset -and $env:ENISHI_VERSION) { continue }
+                throw
+            }
+            $line = Get-Content $sums | Where-Object { $_ -match " \*?$([regex]::Escape($a))$" } | Select-Object -First 1
+            if (-not $line) { throw "enishi: $a not listed in SHA256SUMS" }
+            $want = ($line -split '\s+')[0].ToLower()
+            $got  = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
+            if ($want -ne $got) { throw "enishi: checksum mismatch for $a" }
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri "$base/$a.minisig" -OutFile "$file.minisig"
+            } catch {
+                if ($env:ENISHI_VERSION) { Write-Host "enishi-install: warning: $tag has no signature for $a (releases before v0.1.3 were unsigned)" }
+                else { throw "enishi: no signature for $a in $tag" }
+            }
+        }
+        Write-Host 'enishi-install: checksums ok (signatures are verified by enishi install)'
+        $exe = Join-Path $dir $asset
         $extra = @()
         if ($env:ENISHI_INSTALL_ARGS) { $extra = $env:ENISHI_INSTALL_ARGS -split '\s+' }
         & $exe install @extra
