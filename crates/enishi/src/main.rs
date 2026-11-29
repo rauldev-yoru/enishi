@@ -20,6 +20,7 @@ mod install;
 mod logging;
 mod manage;
 mod mcp_cmd;
+mod trust_cmd;
 
 /// 縁 enishi — a native link between your devices.
 #[derive(Parser)]
@@ -133,6 +134,18 @@ enum Cmd {
     },
     /// Show or change what a peer may do here (edits enishi.toml, then reloads)
     Grant(manage::GrantArgs),
+    /// Show trust changes (new peers, wider grants) that are not active yet; `approve`
+    /// activates them after a local confirmation
+    Trust {
+        #[command(subcommand)]
+        action: Option<TrustCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustCmd {
+    /// Activate the pending changes (asks on this terminal; Windows: a dialog)
+    Approve,
 }
 
 #[derive(Subcommand)]
@@ -190,6 +203,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 update: Some(std::sync::Arc::new(move |order| {
                     install::update::spawn_for_peer(&hook_paths, order)
                 })),
+                // D19: the installed CLI may drive this daemon even when it runs from
+                // elsewhere (a dev build).
+                ipc_clients: install::Manifest::load("enishi")
+                    .ok()
+                    .flatten()
+                    .map(|m| vec![m.bin])
+                    .unwrap_or_default(),
             };
             enishi_core::daemon::run_with(cfg, paths, key, hooks).await?;
             Ok(ExitCode::SUCCESS)
@@ -247,6 +267,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Mcp(args) => mcp_cmd::run(paths, cli.config, cli.device, args).await,
         Cmd::Service { action } => manage::service(&paths, action).await,
         Cmd::Grant(args) => manage::grant(&paths, args).await,
+        Cmd::Trust { action: None } => trust_cmd::status(&paths).await,
+        Cmd::Trust {
+            action: Some(TrustCmd::Approve),
+        } => trust_cmd::approve(&paths).await,
         Cmd::Logs { follow, lines } => logging::show(&paths.log_file(), lines, follow),
         Cmd::Install(args) => install::install(&paths, args).await,
         Cmd::Update(args) => install::update::run(&paths, cli.device, *args).await,
@@ -329,7 +353,7 @@ async fn forward(
             return Ok(code(exit::DAEMON_DOWN));
         }
     };
-    enishi_core::wire::write_frame(&mut stream, &req).await?;
+    ipc::send(paths, &mut stream, &req).await?;
     loop {
         match enishi_core::wire::read_frame::<_, IpcResponse>(&mut stream).await {
             Ok(IpcResponse::Forwarding {
@@ -377,13 +401,46 @@ async fn status(paths: &Paths, device: Option<String>) -> Result<ExitCode> {
     }
 }
 
+/// Local consent for pairing (design D20), one prompt: `Some(true)` confirmed on this
+/// terminal, `Some(false)` no terminal (or Windows, where the daemon asks with a dialog):
+/// pair anyway, the peer stays pending; `None` the user said no.
+fn pair_consent(question: &str) -> Option<bool> {
+    if trust_cmd::DIALOG {
+        return Some(false);
+    }
+    match trust_cmd::ask_yes(question) {
+        Some(true) => Some(true),
+        Some(false) => {
+            eprintln!("cancelled");
+            None
+        }
+        None => {
+            eprintln!(
+                "note: no interactive terminal — the new peer will stay pending until \
+                 `enishi trust approve`"
+            );
+            Some(false)
+        }
+    }
+}
+
 /// One request; daemon/IPC errors become the exit code.
-async fn ask(
+pub(crate) async fn ask(
     paths: &Paths,
     req: &IpcRequest,
     timeout: Duration,
 ) -> Result<Result<IpcResponse, ExitCode>> {
-    match ipc::request_timeout(paths, req, timeout).await {
+    ask_confirmed(paths, req, timeout, false).await
+}
+
+/// [`ask`], saying whether the user confirmed on this terminal (design D20).
+async fn ask_confirmed(
+    paths: &Paths,
+    req: &IpcRequest,
+    timeout: Duration,
+    confirmed: bool,
+) -> Result<Result<IpcResponse, ExitCode>> {
+    match ipc::request_confirmed(paths, req, timeout, confirmed).await {
         Ok(IpcResponse::Error { code: c, message }) => {
             eprintln!("enishi: {message}");
             Ok(Err(code(c)))
@@ -405,7 +462,13 @@ async fn pair(paths: &Paths, action: PairCmd) -> Result<ExitCode> {
                 name: name.clone(),
                 ttl_secs: ttl.as_secs(),
             };
-            match ask(paths, &req, ipc::CLIENT_TIMEOUT).await? {
+            let Some(confirmed) = pair_consent(
+                "Create a pairing invite? The device that uses the code becomes a peer here.",
+            ) else {
+                return Ok(code(1));
+            };
+            // Windows: the daemon shows its own dialog (D20) and waits for the click.
+            match ask_confirmed(paths, &req, Duration::from_secs(130), confirmed).await? {
                 Ok(IpcResponse::Invite {
                     code,
                     ttl_secs,
@@ -416,8 +479,8 @@ async fn pair(paths: &Paths, action: PairCmd) -> Result<ExitCode> {
                     eprintln!(
                         "\nOne-time invite, valid {}. On the other device run:\n  \
                          enishi pair join {code}\nAddress hints: {}\n\
-                         The new peer gets no rights: to let it run commands here add\n  \
-                         [grants.{}]\n  exec = true\nto {cfg_path} and run `enishi reload`.",
+                         The new peer gets no rights: to let it run commands here run\n  \
+                         enishi grant {} --exec\n(edits {cfg_path}).",
                         human(ttl_secs * 1000),
                         if addrs.is_empty() {
                             "none (discovery only)".into()
@@ -434,8 +497,13 @@ async fn pair(paths: &Paths, action: PairCmd) -> Result<ExitCode> {
         }
         PairCmd::Join { code: invite, name } => {
             let req = IpcRequest::PairJoin { code: invite, name };
-            // The daemon bounds the network part (10 s); leave room for it.
-            match ask(paths, &req, Duration::from_secs(20)).await? {
+            let Some(confirmed) =
+                pair_consent("Pair with the device of this code? It becomes a peer here.")
+            else {
+                return Ok(code(1));
+            };
+            // The daemon bounds the network part (10 s) and, on Windows, the dialog.
+            match ask_confirmed(paths, &req, Duration::from_secs(150), confirmed).await? {
                 Ok(IpcResponse::Paired(p)) => {
                     print!("{}", render_paired(&p));
                     Ok(ExitCode::SUCCESS)
@@ -455,9 +523,12 @@ fn render_paired(p: &Paired) -> String {
     if p.default_peer {
         out.push_str(&format!("{} is now the default peer\n", p.name));
     }
+    if p.pending {
+        out.push_str("It is PENDING: not active until you run `enishi trust approve` here.\n");
+    }
     out.push_str(&format!(
-        "It has no rights here. To let it run commands on this device, add\n  \
-         [grants.{}]\n  exec = true\nto {} and run `enishi reload`.\n",
+        "It has no rights here. To let it run commands on this device:\n  \
+         enishi grant {} --exec\n(edits {}; widening a grant asks for your confirmation).\n",
         p.name, p.config
     ));
     out
@@ -490,6 +561,12 @@ fn render_reload(r: &ReloadReport) -> String {
             "needs a daemon restart to take effect: {}\n",
             r.needs_restart.join(", ")
         ));
+    }
+    if !r.pending.is_empty() {
+        out.push_str("pending, NOT active until `enishi trust approve` (local consent):\n");
+        for p in &r.pending {
+            out.push_str(&format!("  {p}\n"));
+        }
     }
     out
 }
@@ -640,10 +717,12 @@ mod tests {
             id: "abc".into(),
             default_peer: true,
             config: "/x/enishi.toml".into(),
+            pending: true,
         });
+        assert!(s.contains("PENDING"), "{s}");
         assert!(s.contains("srv is now the default peer"), "{s}");
         assert!(
-            s.contains("[grants.srv]\n  exec = true\nto /x/enishi.toml"),
+            s.contains("enishi grant srv --exec\n(edits /x/enishi.toml"),
             "{s}"
         );
         let r = render_reload(&ReloadReport {

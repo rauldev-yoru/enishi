@@ -47,7 +47,12 @@ fn usage(message: impl Into<String>) -> IpcResponse {
 
 impl Shared {
     /// `enishi pair invite`.
-    pub(crate) fn pair_invite(&self, name: Option<String>, ttl_secs: u64) -> IpcResponse {
+    pub(crate) fn pair_invite(
+        &self,
+        name: Option<String>,
+        ttl_secs: u64,
+        consented: bool,
+    ) -> IpcResponse {
         let ttl = Duration::from_secs(ttl_secs);
         if ttl.is_zero() || ttl > crate::pair::MAX_TTL {
             return usage("--ttl must be between 1s and 24h");
@@ -65,9 +70,14 @@ impl Shared {
         let secret: [u8; 16] = SecretKey::generate().to_bytes()[..16]
             .try_into()
             .expect("16 bytes");
-        self.gate
-            .invites()
-            .create(secret, name.clone(), ttl, Instant::now(), SystemTime::now());
+        self.gate.invites().create(
+            secret,
+            name.clone(),
+            ttl,
+            Instant::now(),
+            SystemTime::now(),
+            consented,
+        );
         let addrs = self.invite_addrs();
         if addrs.is_empty() {
             warn!("pairing invite has no direct address hints; the joiner relies on discovery");
@@ -84,6 +94,7 @@ impl Shared {
             name = ?name,
             ttl_s = ttl_secs,
             hints = addrs.len(),
+            consented,
             "pairing invite created"
         );
         IpcResponse::Invite {
@@ -98,6 +109,7 @@ impl Shared {
         self: &Arc<Self>,
         code: String,
         name: Option<String>,
+        consented: bool,
     ) -> IpcResponse {
         let inv = match InviteCode::decode(&code) {
             Ok(i) => i,
@@ -198,8 +210,8 @@ impl Shared {
                 };
             }
         };
-        match self.store_peer(&name, their_id, &their_addrs) {
-            Ok(default_peer) => {
+        match self.store_peer(&name, their_id, &their_addrs, consented) {
+            Ok((default_peer, active)) => {
                 info!(
                     peer = %name,
                     device = %their_device,
@@ -213,6 +225,7 @@ impl Shared {
                     id: their_id.to_string(),
                     default_peer,
                     config: self.paths.config_file.display().to_string(),
+                    pending: !active,
                 })
             }
             Err(e) => IpcResponse::Error {
@@ -260,39 +273,63 @@ impl Shared {
             ));
         }
         let addrs: Vec<SocketAddr> = req.addrs.into_iter().take(MAX_ADDRS).collect();
-        if let Err(e) = self.store_peer(&name, id, &addrs) {
-            warn!(peer = %id, "pairing failed saving the config: {e:#}");
-            return refuse(format!("{} could not save its config", self.device));
-        }
+        let consented = self.gate.invites().consented(seq);
+        let active = match self.store_peer(&name, id, &addrs, consented) {
+            Ok((_, active)) => active,
+            Err(e) => {
+                warn!(peer = %id, "pairing failed saving the config: {e:#}");
+                return refuse(format!("{} could not save its config", self.device));
+            }
+        };
         self.gate.invites().consume(seq);
-        info!(peer = %name, device = %device, id = %id, "PAIRED (invite used)");
+        info!(peer = %name, device = %device, id = %id, active, "PAIRED (invite used)");
+        if !active {
+            warn!(
+                peer = %name,
+                "the invite was created without local consent: the new peer stays pending \
+                 until `enishi trust approve`"
+            );
+        }
         PairResponse::Ok {
             device: self.device.clone(),
             addrs: self.stable_addrs(),
         }
     }
 
-    /// Append the peer to our config file and apply it. Caller holds `cfg_edit`.
-    /// Returns whether `default_peer` was set to it.
+    /// Append the peer to our config file and apply it. With `consented` (design D20)
+    /// the peer is also added to the approved trust, so it is active at once; otherwise it
+    /// stays pending. Caller holds `cfg_edit`. Returns whether `default_peer` was set to
+    /// it and whether the peer is active.
     fn store_peer(
         self: &Arc<Self>,
         name: &str,
         id: EndpointId,
         addrs: &[SocketAddr],
-    ) -> Result<bool> {
+        consented: bool,
+    ) -> Result<(bool, bool)> {
         let path = &self.paths.config_file;
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
         let (new_text, default_set) = config::add_peer_to_toml(&text, name, &id, addrs)?;
         let cfg: Config = new_text.parse()?;
         self.check_config(&cfg)?;
+        if consented {
+            // Approve exactly this peer (not other pending edits of the file).
+            let tpath = self.paths.trust_file();
+            let approved = std::fs::read_to_string(&tpath).unwrap_or_else(|_| text.clone());
+            match config::add_peer_to_toml(&approved, name, &id, addrs) {
+                Ok((t, _)) => crate::trust::save(&self.paths, &t)?,
+                Err(e) => warn!("could not approve peer {name:?}: {e:#}"),
+            }
+        }
         config::write_atomic(path, &new_text)?;
-        let report = self.apply_config(cfg);
+        let report = self.load_trusted()?;
         if report.removed.len() + report.changed.len() > 0 || report.added.len() > 1 {
             // The file had other edits not yet reloaded; they are live now too.
             info!(?report, "pairing also applied pending config edits");
         }
-        Ok(default_set)
+        let active = self.cfg().peers.contains_key(name);
+        Ok((default_set, active))
     }
 }
 

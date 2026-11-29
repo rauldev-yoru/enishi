@@ -118,6 +118,8 @@ struct Invite {
     created_wall: SystemTime,
     ttl: Duration,
     used: bool,
+    /// Created with local consent (design D20): the joiner becomes an active peer.
+    consented: bool,
 }
 
 impl Invite {
@@ -153,6 +155,7 @@ impl InviteBook {
         ttl: Duration,
         now: Instant,
         wall: SystemTime,
+        consented: bool,
     ) -> u64 {
         self.prune(now, wall);
         self.next += 1;
@@ -164,6 +167,7 @@ impl InviteBook {
             created_wall: wall,
             ttl,
             used: false,
+            consented,
         });
         self.next
     }
@@ -190,6 +194,11 @@ impl InviteBook {
         } else {
             Ok((inv.seq, inv.name.clone()))
         }
+    }
+
+    /// Whether the invite `seq` was created with local consent (design D20).
+    pub fn consented(&self, seq: u64) -> bool {
+        self.invites.iter().any(|i| i.seq == seq && i.consented)
     }
 
     pub fn consume(&mut self, seq: u64) {
@@ -412,8 +421,9 @@ mod tests {
         let t = Instant::now();
         let w = SystemTime::now();
         let ttl = Duration::from_secs(60);
-        let a = book.create([1; SECRET_LEN], Some("pc".into()), ttl, t, w);
-        let b = book.create([2; SECRET_LEN], None, ttl, t, w);
+        let a = book.create([1; SECRET_LEN], Some("pc".into()), ttl, t, w, true);
+        let b = book.create([2; SECRET_LEN], None, ttl, t, w, false);
+        assert!(book.consented(a) && !book.consented(b));
         assert_ne!(a, b);
         assert_eq!(
             book.check(&[1; SECRET_LEN], t, w).unwrap(),
@@ -441,7 +451,7 @@ mod tests {
         assert!(book.any(later, w), "recently expired still explained");
         let much_later = t + ttl + KEEP_AFTER_EXPIRY;
         assert!(!book.any(much_later, w));
-        book.create([4; SECRET_LEN], None, ttl, much_later, w);
+        book.create([4; SECRET_LEN], None, ttl, much_later, w, false);
         assert_eq!(
             book.check(&[2; SECRET_LEN], much_later, w),
             Err(InviteError::Unknown),

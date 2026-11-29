@@ -60,6 +60,54 @@ pub enum IpcRequest {
     },
     /// The device's version and last update status (added in 0.1.1).
     UpdateStatus { device: Option<String> },
+    /// Preamble (0.1.3, design D19): sent as an extra first frame before a privileged
+    /// request. `token` is the daemon's local capability token (`ipc.token`, rewritten at
+    /// every daemon start); `confirmed` says the CLI asked the user on a terminal (D20 —
+    /// the daemon only believes it if the client process has a controlling terminal).
+    Auth { token: String, confirmed: bool },
+    /// Trust changes in `enishi.toml` that are not active yet (design D20).
+    TrustStatus,
+    /// Activate the pending trust changes whose [`TrustReport::digest`] is `digest` (so
+    /// exactly what the user was shown). Needs local consent (D20).
+    TrustApprove { digest: u64 },
+}
+
+impl IpcRequest {
+    /// Requests that need the D19 checks (enishi executable + capability token): they run
+    /// code or open sessions on peers, change the config or the trust. Read-only queries
+    /// (`Status`, `Services`, `ServiceDetails`, `UpdateStatus`, `TrustStatus`) do not.
+    pub fn is_privileged(&self) -> bool {
+        !matches!(
+            self,
+            IpcRequest::Status { .. }
+                | IpcRequest::Services { .. }
+                | IpcRequest::ServiceDetails { .. }
+                | IpcRequest::UpdateStatus { .. }
+                | IpcRequest::TrustStatus
+                | IpcRequest::Auth { .. }
+        )
+    }
+
+    /// Short name for logs and the audit trail.
+    pub fn word(&self) -> &'static str {
+        match self {
+            IpcRequest::Status { .. } => "status",
+            IpcRequest::Exec { .. } => "exec",
+            IpcRequest::Run { .. } => "run",
+            IpcRequest::Services { .. } => "services",
+            IpcRequest::PairInvite { .. } => "pair-invite",
+            IpcRequest::PairJoin { .. } => "pair-join",
+            IpcRequest::Reload => "reload",
+            IpcRequest::Open { .. } => "open",
+            IpcRequest::Forward { .. } => "forward",
+            IpcRequest::ServiceDetails { .. } => "service-details",
+            IpcRequest::Update { .. } => "update",
+            IpcRequest::UpdateStatus { .. } => "update-status",
+            IpcRequest::Auth { .. } => "auth",
+            IpcRequest::TrustStatus => "trust-status",
+            IpcRequest::TrustApprove { .. } => "trust-approve",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -107,6 +155,17 @@ pub enum IpcResponse {
         version: String,
         status: Option<String>,
     },
+    /// Answer to [`IpcRequest::TrustStatus`] / [`IpcRequest::TrustApprove`].
+    Trust(TrustReport),
+}
+
+/// Trust changes in the config file that are not active (design D20).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TrustReport {
+    /// One line per pending change (`new peer "x" (id…)`, `peer "x": exec`, …).
+    pub pending: Vec<String>,
+    /// Identifies this exact list for [`IpcRequest::TrustApprove`].
+    pub digest: u64,
 }
 
 /// A pairing that completed on this device.
@@ -121,6 +180,9 @@ pub struct Paired {
     pub default_peer: bool,
     /// Config file that was updated.
     pub config: String,
+    /// The new peer is stored but not active: pairing ran without local consent (D20),
+    /// activate it with `enishi trust approve` (0.1.3; appended field).
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -131,6 +193,9 @@ pub struct ReloadReport {
     pub changed: Vec<String>,
     /// Settings that only take effect after a restart.
     pub needs_restart: Vec<String>,
+    /// Trust widenings found in the file that stay inactive until approved (D20, 0.1.3;
+    /// appended field).
+    pub pending: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

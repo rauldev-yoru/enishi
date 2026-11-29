@@ -14,4 +14,5 @@ mod pairing;
 pub mod paths;
 pub mod policy;
 pub mod session;
+pub mod trust;
 pub mod wire;

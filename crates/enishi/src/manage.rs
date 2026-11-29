@@ -118,7 +118,10 @@ fn read_config(paths: &Paths) -> Result<String> {
 async fn commit(paths: &Paths, text: &str) -> Result<()> {
     write_atomic(&paths.config_file, text)?;
     match ipc::request_timeout(paths, &IpcRequest::Reload, ipc::CLIENT_TIMEOUT).await {
-        Ok(IpcResponse::Reloaded(_)) => println!("daemon reloaded"),
+        Ok(IpcResponse::Reloaded(r)) => {
+            println!("daemon reloaded");
+            crate::trust_cmd::after_reload(paths, &r.pending).await?;
+        }
         Ok(IpcResponse::Error { message, .. }) => {
             eprintln!("enishi: config written, but the daemon refused to reload it: {message}")
         }

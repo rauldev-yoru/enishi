@@ -75,6 +75,25 @@ impl Paths {
         self.dir.join(UPDATE_STATUS_FILE)
     }
 
+    /// The daemon's local capability token (design D19): random, rewritten at every daemon
+    /// start, readable only by the user. Unix: next to the socket; Windows: config dir.
+    pub fn ipc_token(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            self.ipc_socket().with_extension("token")
+        }
+        #[cfg(not(unix))]
+        {
+            self.dir.join("ipc.token")
+        }
+    }
+
+    /// The approved trust (design D20): a copy of the config as last approved; only its
+    /// peers, grants and services are used.
+    pub fn trust_file(&self) -> PathBuf {
+        self.dir.join("trust.toml")
+    }
+
     /// Log of the detached updater.
     pub fn update_log(&self) -> PathBuf {
         self.dir.join(UPDATE_LOG_FILE)

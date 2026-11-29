@@ -227,6 +227,21 @@ pub type UpdateHook = Arc<dyn Fn(UpdateOrder) -> Result<String, String> + Send +
 #[derive(Clone, Default)]
 pub struct Hooks {
     pub update: Option<UpdateHook>,
+    /// Extra executables allowed as privileged IPC clients (design D19), e.g. the
+    /// installed `enishi` when the daemon runs from elsewhere. The daemon's own executable
+    /// (and `enishi`/`enishiw` next to it) is always allowed.
+    pub ipc_clients: Vec<std::path::PathBuf>,
+}
+
+/// Outcome of a local confirmation (design D20).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Consent {
+    Granted,
+    /// No interactive confirmation was possible: the change stays pending.
+    NotInteractive(String),
+    /// The user said no (Windows dialog).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Declined,
 }
 
 pub(crate) struct Shared {
@@ -250,6 +265,12 @@ pub(crate) struct Shared {
     hooks: Hooks,
     /// Resumable sessions served here (design D18).
     pub(crate) detached: crate::detach::Registry,
+    /// Local capability token of this daemon start (design D19).
+    token: String,
+    /// This daemon's executable (D19: `enishi`/`enishiw` next to it are trusted clients).
+    own_exe: Option<std::path::PathBuf>,
+    /// Trust changes in the file that are not active (design D20).
+    pending: Mutex<Vec<String>>,
 }
 
 impl Shared {
@@ -420,21 +441,223 @@ impl Shared {
     /// `enishi reload`: re-read the config file and apply it.
     async fn reload(self: &Arc<Self>) -> IpcResponse {
         let _edit = self.cfg_edit.lock().await;
-        let cfg = match Config::load(&self.paths.config_file)
-            .and_then(|c| self.check_config(&c).map(|_| c))
-        {
-            Ok(c) => c,
+        match self.load_trusted() {
+            Ok(report) => {
+                info!(?report, "config reloaded");
+                IpcResponse::Reloaded(report)
+            }
             Err(e) => {
                 warn!("reload refused, keeping the running config: {e:#}");
-                return IpcResponse::Error {
+                IpcResponse::Error {
                     code: exit::USAGE,
                     message: format!("config not reloaded (running config unchanged): {e:#}"),
+                }
+            }
+        }
+    }
+
+    /// Read the config file, intersect it with the approved trust (design D20) and apply
+    /// the result. Widenings stay pending and are reported. Caller holds `cfg_edit`.
+    pub(crate) fn load_trusted(self: &Arc<Self>) -> Result<ReloadReport> {
+        let (file, _text, m) = crate::trust::evaluate(&self.paths)?;
+        self.check_config(&file)?;
+        let mut report = self.apply_config(m.effective);
+        if !m.pending.is_empty() {
+            warn!(
+                pending = ?m.pending,
+                "config asks for trust that is not approved; it stays inactive until \
+                 `enishi trust approve`"
+            );
+        }
+        report.pending = m.pending.clone();
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = m.pending;
+        Ok(report)
+    }
+
+    /// `enishi trust`: what the file asks for beyond the approved trust.
+    fn trust_status(&self) -> IpcResponse {
+        match crate::trust::evaluate(&self.paths) {
+            Ok((_, _, m)) => IpcResponse::Trust(enishi_proto::ipc::TrustReport {
+                digest: crate::trust::digest(&m.pending),
+                pending: m.pending,
+            }),
+            Err(e) => IpcResponse::Error {
+                code: exit::USAGE,
+                message: format!("{e:#}"),
+            },
+        }
+    }
+
+    /// `enishi trust approve`: activate exactly the pending list identified by `digest`,
+    /// after a local confirmation (design D20).
+    async fn trust_approve(
+        self: &Arc<Self>,
+        digest: u64,
+        client: &ipc::ClientInfo,
+        confirmed: bool,
+    ) -> IpcResponse {
+        let _edit = self.cfg_edit.lock().await;
+        let (file, text, m) = match crate::trust::evaluate(&self.paths)
+            .and_then(|r| self.check_config(&r.0).map(|_| r))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return IpcResponse::Error {
+                    code: exit::USAGE,
+                    message: format!("{e:#}"),
                 };
             }
         };
-        let report = self.apply_config(cfg);
-        info!(?report, "config reloaded");
-        IpcResponse::Reloaded(report)
+        if m.pending.is_empty() {
+            return IpcResponse::Trust(Default::default());
+        }
+        if crate::trust::digest(&m.pending) != digest {
+            return IpcResponse::Error {
+                code: exit::USAGE,
+                message: "the pending changes are not the ones shown (the config changed); \
+                          run `enishi trust approve` again"
+                    .into(),
+            };
+        }
+        let summary = format!(
+            "Activate these trust changes in {}?\n\n{}",
+            self.paths.config_file.display(),
+            m.pending.join("\n")
+        );
+        match self.consent(client, confirmed, summary).await {
+            Consent::Granted => {}
+            Consent::Declined => {
+                self.audit_ipc("trust-approve", client, Some("declined by the user"));
+                return IpcResponse::Error {
+                    code: exit::NOT_ALLOWED,
+                    message: "declined; nothing was activated".into(),
+                };
+            }
+            Consent::NotInteractive(why) => {
+                self.audit_ipc("trust-approve", client, Some(&why));
+                return IpcResponse::Error {
+                    code: exit::NOT_ALLOWED,
+                    message: format!("not approved: {why}"),
+                };
+            }
+        }
+        if let Err(e) = crate::trust::save(&self.paths, &text) {
+            return IpcResponse::Error {
+                code: 1,
+                message: format!("saving the approved trust: {e:#}"),
+            };
+        }
+        let _ = self.apply_config(file);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let detail = m.pending.join("; ");
+        self.audit_ipc("trust-approved", client, None);
+        info!(approved = %detail, "trust changes approved locally");
+        IpcResponse::Trust(enishi_proto::ipc::TrustReport {
+            pending: m.pending,
+            digest,
+        })
+    }
+
+    /// Ask the local user to confirm a trust widening (design D20). Linux/macOS: the CLI
+    /// asked on its terminal (`confirmed`) and the client process really has a controlling
+    /// terminal. Windows: a native Yes/No dialog shown by this daemon in the user's
+    /// session (the CLI's word is not enough there).
+    pub(crate) async fn consent(
+        &self,
+        client: &ipc::ClientInfo,
+        confirmed: bool,
+        summary: String,
+    ) -> Consent {
+        #[cfg(windows)]
+        {
+            let _ = confirmed;
+            let text = format!("{summary}\n\nRequested by {}.\n\nAllow?", client.describe());
+            let ask = tokio::task::spawn_blocking(move || dialog(&text));
+            match tokio::time::timeout(Duration::from_secs(120), ask).await {
+                Ok(Ok(true)) => Consent::Granted,
+                Ok(Ok(false)) => Consent::Declined,
+                _ => Consent::NotInteractive(
+                    "no answer to the confirmation dialog within 120 s".into(),
+                ),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = summary;
+            if !confirmed {
+                Consent::NotInteractive(
+                    "needs a confirmation on an interactive terminal (run `enishi trust \
+                     approve` in a terminal)"
+                        .into(),
+                )
+            } else if !client.tty {
+                Consent::NotInteractive("the confirming process has no controlling terminal".into())
+            } else {
+                Consent::Granted
+            }
+        }
+    }
+
+    /// D19: privileged requests only from an enishi executable presenting this daemon's
+    /// capability token.
+    fn authorize_ipc(&self, c: &ipc::ClientInfo, token: Option<&str>) -> Result<(), String> {
+        use subtle::ConstantTimeEq;
+        let Some(exe) = &c.exe else {
+            return Err(format!(
+                "cannot identify the IPC client process ({})",
+                c.describe()
+            ));
+        };
+        if !self.exe_allowed(exe) {
+            return Err(format!(
+                "IPC client is not an enishi executable ({})",
+                c.describe()
+            ));
+        }
+        match token {
+            Some(t) if bool::from(t.as_bytes().ct_eq(self.token.as_bytes())) => Ok(()),
+            Some(_) => Err("invalid local capability token".into()),
+            None => {
+                Err("missing local capability token (enishi CLI older than the daemon?)".into())
+            }
+        }
+    }
+
+    fn exe_allowed(&self, exe: &std::path::Path) -> bool {
+        let norm =
+            |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let exe = norm(exe);
+        if self.hooks.ipc_clients.iter().any(|a| norm(a) == exe) {
+            return true;
+        }
+        let Some(own) = &self.own_exe else {
+            return false;
+        };
+        let own = norm(own);
+        if own == exe {
+            return true;
+        }
+        let stem = exe
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let ext_ok = match exe.extension() {
+            None => cfg!(not(windows)),
+            Some(e) => cfg!(windows) && e.eq_ignore_ascii_case("exe"),
+        };
+        own.parent() == exe.parent() && ext_ok && (stem == "enishi" || stem == "enishiw")
+    }
+
+    /// One audit line per privileged IPC request: who (pid, exe) asked for what.
+    pub(crate) fn audit_ipc(&self, word: &str, c: &ipc::ClientInfo, error: Option<&str>) {
+        let detail = c.describe();
+        let e = Entry::service(Direction::In, "local", word, &[])
+            .event("ipc", Some(&detail))
+            .finish(None, error, Duration::ZERO);
+        self.audit.record(&e);
     }
 
     /// `enishi services`: ask the peer which services it publishes to us.
@@ -651,8 +874,11 @@ impl Shared {
                         .collect(),
                 })
             }
-            IpcRequest::PairInvite { name, ttl_secs } => self.pair_invite(name, ttl_secs),
+            IpcRequest::TrustStatus => self.trust_status(),
             IpcRequest::Exec { .. }
+            | IpcRequest::PairInvite { .. }
+            | IpcRequest::Auth { .. }
+            | IpcRequest::TrustApprove { .. }
             | IpcRequest::Run { .. }
             | IpcRequest::Open { .. }
             | IpcRequest::Forward { .. }
@@ -788,6 +1014,7 @@ pub async fn run_with(cfg: Config, paths: Paths, key: SecretKey, hooks: Hooks) -
         bail!("a configured peer has this device's own id");
     }
 
+    let paths_token = paths.clone();
     let gate = Arc::new(Gate {
         allowed: RwLock::new(HashSet::new()),
         invites: Mutex::new(InviteBook::default()),
@@ -838,10 +1065,23 @@ pub async fn run_with(cfg: Config, paths: Paths, key: SecretKey, hooks: Hooks) -
         incoming: Mutex::new(HashMap::new()),
         hooks,
         detached: Default::default(),
+        token: ipc::write_token(&paths_token)?,
+        own_exe: std::env::current_exe().ok().map(|p| {
+            let s = p.to_string_lossy();
+            match s.strip_suffix(" (deleted)") {
+                Some(t) => t.into(),
+                None => p,
+            }
+        }),
+        pending: Mutex::new(Vec::new()),
     });
     let n_peers = cfg.peers.len();
-    // Starts a supervisor per peer and fills the allow-list.
-    shared.apply_config(cfg);
+    // Starts a supervisor per peer and fills the allow-list — with the approved trust
+    // only (design D20).
+    if let Err(e) = shared.load_trusted() {
+        warn!("applying the config with the approved trust failed: {e:#}");
+        bail!("{e:#}");
+    }
     info!(
         device = %shared.device,
         id = %id,
@@ -860,8 +1100,9 @@ pub async fn run_with(cfg: Config, paths: Paths, key: SecretKey, hooks: Hooks) -
             match listener.accept().await {
                 Ok(stream) => {
                     let sh = ipc_shared.clone();
+                    let client = ipc::client_info(&stream);
                     tokio::spawn(async move {
-                        if let Err(e) = serve_ipc(sh, stream).await {
+                        if let Err(e) = serve_ipc(sh, stream, client).await {
                             debug!("ipc client: {e:#}");
                         }
                     });
@@ -898,13 +1139,64 @@ pub async fn run_with(cfg: Config, paths: Paths, key: SecretKey, hooks: Hooks) -
 }
 
 /// One CLI connection: a single request, or an exec session that streams.
-async fn serve_ipc<S>(sh: Arc<Shared>, mut stream: S) -> Result<()>
+async fn serve_ipc<S>(sh: Arc<Shared>, mut stream: S, client: ipc::ClientInfo) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let req: IpcRequest =
+    let first: IpcRequest =
         tokio::time::timeout(ipc::CLIENT_TIMEOUT, wire::read_frame(&mut stream)).await??;
+    let (auth, req) = match first {
+        IpcRequest::Auth { token, confirmed } => {
+            let req: IpcRequest =
+                tokio::time::timeout(ipc::CLIENT_TIMEOUT, wire::read_frame(&mut stream)).await??;
+            (Some((token, confirmed)), req)
+        }
+        r => (None, r),
+    };
+    // Design D19: privileged requests need an enishi executable + the capability token.
+    let mut confirmed = false;
+    if req.is_privileged() {
+        let token = auth.as_ref().map(|(t, _)| t.as_str());
+        match sh.authorize_ipc(&client, token) {
+            Ok(()) => {
+                sh.audit_ipc(req.word(), &client, None);
+                confirmed = auth.as_ref().is_some_and(|(_, c)| *c);
+            }
+            Err(message) => {
+                warn!("IPC {} refused: {message}", req.word());
+                sh.audit_ipc(req.word(), &client, Some(&message));
+                let resp = IpcResponse::Error {
+                    code: exit::NOT_ALLOWED,
+                    message,
+                };
+                return wire::write_frame(&mut stream, &resp).await;
+            }
+        }
+    }
     match req {
+        IpcRequest::TrustApprove { digest } => {
+            let resp = sh.trust_approve(digest, &client, confirmed).await;
+            wire::write_frame(&mut stream, &resp).await
+        }
+        IpcRequest::PairInvite { name, ttl_secs } => {
+            let consent = sh
+                .consent(
+                    &client,
+                    confirmed,
+                    "Create a pairing invite? The device that uses the code becomes a \
+                     peer of this device (with no rights)."
+                        .into(),
+                )
+                .await;
+            let resp = match consent {
+                Consent::Declined => IpcResponse::Error {
+                    code: exit::NOT_ALLOWED,
+                    message: "declined; no invite created".into(),
+                },
+                c => sh.pair_invite(name, ttl_secs, c == Consent::Granted),
+            };
+            wire::write_frame(&mut stream, &resp).await
+        }
         IpcRequest::Exec { device, request } => {
             session::client(sh, stream, device, SessionKind::Exec(request)).await
         }
@@ -947,7 +1239,22 @@ where
             wire::write_frame(&mut stream, &resp).await
         }
         IpcRequest::PairJoin { code, name } => {
-            let resp = sh.pair_join(code, name).await;
+            let consent = sh
+                .consent(
+                    &client,
+                    confirmed,
+                    "Pair with the device of this invite code? It becomes a peer of this \
+                     device (with no rights)."
+                        .into(),
+                )
+                .await;
+            let resp = match consent {
+                Consent::Declined => IpcResponse::Error {
+                    code: exit::NOT_ALLOWED,
+                    message: "declined; not paired".into(),
+                },
+                c => sh.pair_join(code, name, c == Consent::Granted).await,
+            };
             wire::write_frame(&mut stream, &resp).await
         }
         IpcRequest::Reload => {
@@ -1254,4 +1561,28 @@ mod tests {
         assert!(!rl.allow(1, t + Duration::from_secs(59)));
         assert!(rl.allow(1, t + Duration::from_secs(61)));
     }
+}
+
+/// A Yes/No message box in the user's session (design D20); `true` = Yes.
+#[cfg(windows)]
+fn dialog(text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let (t, c) = (wide(text), wide("enishi — confirm a trust change"));
+    // SAFETY: NUL-terminated UTF-16 buffers that outlive the call; no owner window.
+    let r = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            t.as_ptr(),
+            c.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    r == IDYES
 }

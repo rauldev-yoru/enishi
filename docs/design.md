@@ -70,7 +70,8 @@ clashes with real flags, working shell completion). Decided in D1.
 | `enishi firewall [--name N] [--remove \| --check]` | Windows: Private-only inbound rule for enishi (self-elevates: one UAC prompt; `--check` is read-only). |
 | `enishi id` | Print this device's public id. |
 | `enishi pair invite` / `enishi pair join <code>` | One-time pairing (see §6). |
-| `enishi reload` | Re-read `enishi.toml` into the running daemon (peers, grants, services). |
+| `enishi reload` | Re-read `enishi.toml` into the running daemon (peers, grants, services). Widened trust stays pending (D20). |
+| `enishi trust` / `enishi trust approve` | List trust changes in `enishi.toml` that are not active / activate them after a local confirmation (§6.4, D20). |
 | `enishi status [-d dev]` | Peers, presence (`online`, `asleep/offline`, last seen), latency. |
 | `enishi exec [-d dev] [opts] -- <cmd> [args…]` | Run a native command on the peer; stdin/stdout/stderr streamed, exit code propagated. |
 | `enishi shell [-d dev]` | Interactive shell on the peer (PTY / ConPTY). v0.2. |
@@ -419,7 +420,9 @@ per connection (`Status {device}`, `PairInvite`, `PairJoin`, `Reload`,
 generic session carrier, used for transparent MCP):
 the daemon answers `ExecStarted` (or `Error {code, message}`) and the connection then
 carries the same `ExecFrame`s as the peer stream, relayed both ways. The CLI keeps the connection open
-after stdin EOF; closing it means "caller gone".
+after stdin EOF; closing it means "caller gone". Since 0.1.3 privileged requests are
+preceded by an `Auth {token, confirmed}` frame and checked (§6.4, D19); `TrustStatus` /
+`TrustApprove {digest}` → `Trust {pending, digest}` drive D20.
 
 ### 5.1 Resumable sessions (0.1.2, D18)
 
@@ -560,7 +563,9 @@ their links closed (and changed ones re-dialed), the handshake allow-list is upd
 grants and services are read per session, so they apply to new sessions (running
 sessions keep going). `[device] name` / `listen_port` changes are reported as needing a
 restart. There is no file watcher: edit, then `enishi reload`. Pairing uses the same
-path, so it also picks up pending manual edits.
+path, so it also picks up pending manual edits. Since 0.1.3 reload applies the file
+*intersected with the approved trust* (§6.4, D20): new peers and wider grants are reported
+as pending, never activated; narrowing applies at once.
 
 ### 6.2 Threat model (hardening plan — decisions D19–D26, §10)
 
@@ -582,8 +587,9 @@ device, disk or backup; (A6) supply chain (release assets, installer).
 | S2 | Pairing secret: 128-bit, one use, constant-time compare, TTL ≤ 24 h | Mitigated (brute force infeasible) | §6.1, `pairing.rs` |
 | S3 | Unknown ids are allowed on the pair ALPN while an invite is open — no rate limit | Partial (DoS only) | §6.1 |
 | S4 | Identity key at rest: plaintext 32 bytes; Linux 0600 in a 0700 dir; Windows relies on the inherited `%APPDATA%` ACL (SYSTEM, Administrators, user) — the "tighter ACL set by the installer" mentioned in `identity.rs` does not exist; `%APPDATA%` is the **Roaming** profile (roams/backs up) | Partial | `identity.rs:23`, no ACL code in `install/` |
-| S5 | Local IPC: Linux socket 0600, Windows pipe rejects remote clients but accepts **any process of the same user**; no further authentication — any local process can ask the daemon to `exec` on every peer that grants it (lateral movement A4) | **Open** | `ipc.rs:224`, `ipc.rs:284` |
-| S6 | Config integrity: `enishi.toml` is writable by the user and `reload` (also over IPC) applies new peers and grants with no confirmation | **Open** (A4 can add itself as a peer) | §6.1 Reload |
+| S0 | Wire decoding: `SessionKind::Resumable(Box<SessionKind>)` decoded recursively — a ~10 KB nested frame from a paired peer (stream/1) or any local process (IPC `Open`) overflowed the stack and aborted the daemon before any grant check | Mitigated (0.1.3): non-recursive `ResumableKind`, strict decoding (no trailing bytes) | `enishi-proto/src/session.rs`, `frame.rs` |
+| S5 | Local IPC: Linux socket 0600, Windows pipe rejects remote clients but accepted **any process of the same user** | Partial (0.1.3, D19): privileged requests need an enishi executable (SO_PEERCRED → `/proc/<pid>/exe`; `GetNamedPipeClientProcessId` → image path) **and** the per-start capability token; every privileged request is audited with pid + exe. A same-user process can still run the enishi binary itself (→ D20 limits what that buys) | `enishi-core/src/ipc.rs`, `daemon.rs` `authorize_ipc` |
+| S6 | Config integrity: `enishi.toml` is writable by the user and `reload` applied new peers and grants with no confirmation | Partial (0.1.3, D20): widenings stay pending until a local confirmation; a same-user attacker that can also write `trust.toml` and restart the daemon, or drive a pty/the dialog, still wins (§6.4 limits) | `enishi-core/src/trust.rs` |
 | S7 | Grant granularity: `exec = true` is a full shell; `Rules` (allowlists) are modelled but refused | Partial | `policy.rs:27` |
 | S8 | Detached-session resume: bound to the peer name and a 128-bit token compared in constant time | Mitigated | `detach.rs:179-188` |
 | S9 | Wire limits: frames ≤ 1 MiB, queued frames ≤ 64, unacked input ≤ 8 MiB; no cap on streams or sessions per peer | Partial (authenticated DoS) | `frame.rs:11`, `session.rs:53,115` |
@@ -603,6 +609,85 @@ device, disk or backup; (A6) supply chain (release assets, installer).
 - **D24 — Signed releases (S10, S14).** (a) Sign release assets with a minisign key held offline/in CI secret; `install`/`update` verify the signature with the public key compiled into the binary, `SHA256SUMS` stays as transport integrity; ship `enishiw.exe` as a CI-built GUI-subsystem binary (no local patching); Authenticode via SignPath (OSS) later. (b) Authenticode only.
 - **D25 — Resource limits (S3, S9).** (a) Caps per peer: concurrent sessions/streams, pair attempts per minute per id/IP, detached sessions total. (b) Defer.
 - **D26 — Audit trail (S12).** (a) Rotation (size-based), 0600, append-only hash chain so tampering is detectable. (b) Rotation + 0600 only.
+
+### 6.4 Local authentication and consent as implemented (0.1.3, D19 + D20)
+
+**D19 — who may drive the daemon.** Every IPC connection is attributed to a process:
+Linux `SO_PEERCRED` pid → `/proc/<pid>/exe` (a ` (deleted)` suffix — binary replaced by an
+upgrade — is ignored); Windows `GetNamedPipeClientProcessId` → `QueryFullProcessImageNameW`.
+Requests are split:
+
+- *read-only* — `Status`, `Services`, `ServiceDetails`, `UpdateStatus`, `TrustStatus`: no
+  checks (monitors and health checks keep working with any client);
+- *privileged* — `Exec`, `Run`, `Open` (MCP/service sessions), `Forward`, `Update`,
+  `PairInvite`, `PairJoin`, `Reload`, `TrustApprove`: the client executable must be the
+  daemon's own executable, `enishi`/`enishiw` (`.exe` on Windows) **in the same directory**,
+  or the installed CLI from the install record (`installs/enishi.json`, for a dev daemon);
+  and the connection must start with `Auth {token, confirmed}` carrying the **local
+  capability token**: 32 random bytes (hex) written at every daemon start, user-only (unix
+  0600 `<socket>.token`, i.e. `$XDG_RUNTIME_DIR/enishi.token` for the default instance;
+  Windows `ipc.token` in the config dir with an explicit user-only ACL set by `icacls`).
+  The CLI reads the token itself, so its UX is unchanged; no token file → no preamble (a
+  0.1.2 daemon). Refusal → `254` with the reason; every privileged request — accepted or
+  refused — writes an audit line `{"peer":"local","service":"<request>","event":"ipc",
+  "detail":"pid … exe …","error"?}`.
+
+Honest limits: this stops scripts and foreign binaries (python, node, a dropped exe) from
+talking to the socket/pipe directly, and makes every attempt attributable. It does **not**
+stop a same-user process that runs the real `enishi` binary (it can then do whatever the
+user can from a terminal) or reads the token and injects into an enishi process. That is
+why D20 limits what the IPC can do *without* the user.
+
+**D20 — widening trust needs local consent.** `enishi.toml` is the *requested* trust;
+`trust.toml` (config dir, 0600 / user-only ACL) is a copy of the config as last
+**approved**. The daemon always runs with the intersection (`enishi-core/src/trust.rs`):
+
+- a peer is active only if `trust.toml` has the same name with the same id;
+- `exec`/`mcp`: the file's policy when it is no wider than the approved one, else the
+  approved one (deny when incomparable); `update`: file AND approved; `services`: only
+  approved names;
+- a service's `allow` only lists approved peers; a service whose command/target/env/cwd/
+  `allow_args` changed keeps its approved definition while anyone may use it.
+
+Anything beyond that is **pending**: `reload`, a daemon start and every config command
+report it (`pending, NOT active until enishi trust approve`), the daemon logs it and keeps
+running with the old effective trust. Narrowing (peer removed, grant revoked) applies at
+once; when nothing is pending the approved copy follows the file, so a removed grant needs a
+new approval to come back. First start without `trust.toml` (upgrade from 0.1.2): the
+current file becomes the approved trust — nothing changes for existing installs.
+
+Activation needs an explicit local confirmation:
+
+- `enishi trust` lists pending changes; `enishi trust approve` shows them and asks once.
+  It sends `TrustApprove {digest}` (digest of the exact list shown — a list that changed in
+  between is refused). Linux/macOS: the CLI asks `[y/N]` on its terminal (no terminal →
+  refused, "needs an interactive terminal") and the daemon accepts the `confirmed` claim
+  only if the client process has a controlling terminal (`/proc/<pid>/stat` `tty_nr`).
+  Windows: the CLI does not ask; the daemon shows a native Yes/No dialog (`MessageBoxW`,
+  top-most, default No) in the user's session with the list and the requesting pid/exe; no
+  answer in 120 s → refused.
+- `enishi grant …`, `service add/import` edit the file, reload, and if that left anything
+  pending run the same approval (one prompt / dialog); non-interactive → printed as pending.
+- `enishi pair invite` / `pair join` ask once (Linux terminal prompt / Windows dialog) before
+  creating the invite / joining. Confirmed → only the new peer is added to `trust.toml`
+  (other pending edits stay pending) and it is active at once. Not confirmable (no
+  terminal) → pairing completes but the peer is stored pending (`Paired.pending`, a log
+  warning on the inviter); a "No" in the dialog or at the prompt cancels it.
+
+Honest limits: a same-user process can still (a) drive a pseudo-terminal (`script`,
+`pty.fork`) and answer `y`, or synthesize input into the Windows dialog (same integrity
+level), or (b) write `trust.toml` itself and restart the daemon (or delete it: the next
+start re-bootstraps from the file). D20 removes the *silent IPC/reload path* the red team
+used and makes the attack visible (prompt/dialog, audit, log); protecting `trust.toml` from
+the user's own processes needs OS secure storage or a privileged helper (future, with D22).
+
+Wire/compat: `IpcRequest::{Auth, TrustStatus, TrustApprove}`, `IpcResponse::Trust` are
+appended variants; `ReloadReport.pending` and `Paired.pending` are appended fields (a
+0.1.2 CLI still decodes them, it ignores trailing bytes). A 0.1.3 CLI against a 0.1.2 daemon
+sends no preamble (no token file); its `reload` and `pair` replies fail to decode (the old
+`ReloadReport`/`Paired` lack `pending`) although the daemon did the work. A 0.1.2 CLI
+against a 0.1.3 daemon gets `254 missing local capability token` for privileged requests —
+upgrade the CLI with the daemon (they are the same binary). Peer-to-peer wire: unchanged.
 
 ### 6.3 Red-team test plan
 
@@ -826,8 +911,8 @@ builds for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` + `SHA256SUMS
 | **D16** | Remote update needs its own grant `[grants.<peer>] update = true` (default deny, `enishi grant <peer> --update`, one `authorize_update`). `exec = true` does not imply it: exec can already run an installer, but `update` is a narrow, audited capability (fixed binary source, checksum, rollback) that a device may want to give a peer that has no shell at all. `update --status` needs the same grant. |
 | **D17** | Updates never run inside the daemon's lifetime: stage 1 verifies and stages, stage 2 is detached (Linux: transient `systemd-run --user` unit, fallback `setsid -f`; Windows: job breakaway checked with `IsProcessInJob`, fallback one-shot scheduled task) and owns stop → swap → start → health check (new version over IPC), rolling back to the backed-up binary and record on any failure after the stop. Progress is a phase timeline in `update.json` (+ `update.log`), which is also what a remote caller polls. |
 | **D18** | Service sessions survive link loss: the serving side detaches (process kept for `detach_ttl`, default 10 min, `0` = off; output into a bounded numbered replay buffer, stdin paused) and the caller daemon resumes the same process with `{id, token, seq}` on reconnect; input/output are acked both ways so nothing is lost or duplicated. Fallback (expired / peer restarted / overflow) is the old respawn + handshake replay. Exec stays non-resumable. The MCP shim keeps in-flight requests up to 30 s and fails new ones fast while detached (§5.1). |
-| **D19** | Local IPC is authenticated: the daemon resolves the client process (peer credentials / pipe client PID) and requires the installed enishi executable, plus a per-boot local capability token (0600 / user-only ACL) for `exec`, `mcp`, `forward` and config-changing requests. Raises the cost for same-user malware and makes attempts auditable; it is not a complete defence against it. |
-| **D20** | Widening trust needs local consent: new peers and grants become effective only after an interactive confirmation on the granting device (TTY prompt / Windows dialog); `reload` never widens grants silently (it reports them as pending). |
+| **D19** | Local IPC is authenticated: the daemon resolves the client process (peer credentials / pipe client PID) and requires an enishi executable (its own, `enishi`/`enishiw` next to it, or the installed CLI), plus a per-daemon-start local capability token (0600 / user-only ACL) for `exec`, `run`/`open` (mcp, services), `forward`, `update`, pairing, `reload` and `trust approve`; read-only requests stay open. Every privileged request is audited with pid + exe. Raises the cost for same-user malware and makes attempts auditable; it is not a complete defence against it (§6.4). Implemented in 0.1.3. |
+| **D20** | Widening trust needs local consent: the daemon runs with `enishi.toml` ∩ the approved `trust.toml`; new peers, changed peer ids, wider `exec`/`mcp`/`update`/`services`, new service `allow` entries and changed service commands stay pending until `enishi trust approve` (terminal prompt checked against the client's controlling tty on Linux; daemon-shown dialog on Windows); `grant`/`service`/`pair` pass through the same single confirmation; narrowing applies at once. Implemented in 0.1.3 (§6.4). |
 | **D21** | Fine-grained grants: `ExecPolicy::Rules` (allow/deny on argv[0], optional regex) for `exec` and `mcp`, plus an allowlist for `forward`; `exec = true` stays as the explicit full-shell grant. |
 | **D22** | Key at rest: Windows moves the key to `%LOCALAPPDATA%` (non-roaming), encrypts it with DPAPI (user scope) and sets an explicit user-only ACL; Linux keeps 0600 and the daemon refuses to start with looser permissions; optional OS keyring later. |
 | **D23** | Revocation: `enishi peer remove <name>` drops the peer and kills its live and detached sessions at once; `enishi peer revoke <id>` also sends a signed revocation to the remaining peers. |

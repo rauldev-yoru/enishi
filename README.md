@@ -99,19 +99,23 @@ install time is pinned into the service.
 enishi install                             # or run `enishi up` in a terminal
 
 # device A
-enishi pair invite                         # prints a one-time code (valid 10 min)
+enishi pair invite                         # asks you to confirm, prints a one-time code (valid 10 min)
 # device B
-enishi pair join enishi1-…                 # both sides now know each other
+enishi pair join enishi1-…                 # asks you to confirm; both sides now know each other
 enishi status
 ```
 
-A new peer can do **nothing** until you grant it something:
+A new peer can do **nothing** until you grant it something. Anything that widens trust (a new
+peer, a wider grant) asks for a local confirmation — on a terminal on Linux, in a dialog on
+Windows — so a script or an edited `enishi.toml` alone cannot activate it:
 
 ```bash
 enishi grant server --exec                 # let "server" run commands here
 enishi grant server --service filesystem   # let it use one published service
 enishi grant server --mcp                  # let it start MCP servers here (transparent mode)
 enishi grant server --update               # let it update enishi here (enishi -d <this> update)
+enishi trust                               # trust changes that are pending (not active yet)
+enishi trust approve                       # review and activate them
 ```
 
 ## Run commands
@@ -194,6 +198,10 @@ every TCP connection is a stream inside the one encrypted link. Forwards can als
 - Pairing uses one-time, expiring invites.
 - Everything is denied unless granted per peer: `exec`, transparent `mcp`, remote `update` and
   each service are separate grants.
+- New peers and wider grants need a local confirmation; `enishi reload` and config edits only
+  narrow trust silently (widenings stay pending until `enishi trust approve`).
+- The local daemon only takes commands from the enishi executable with a per-start token, and
+  logs which process asked.
 - Every session is written to a local audit log (`audit.jsonl`).
 
 ## Measured (Linux server ↔ Windows 11, LAN)

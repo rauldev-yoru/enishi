@@ -46,7 +46,11 @@ pub async fn open_session(paths: &Paths, req: &IpcRequest) -> Result<ClientStrea
     let mut stream = connect(paths)
         .await
         .map_err(|e| (exit::DAEMON_DOWN, e.to_string()))?;
+    let pre = preamble(paths, req, false);
     let exchange = async {
+        if let Some(p) = &pre {
+            wire::write_frame(&mut stream, p).await?;
+        }
         wire::write_frame(&mut stream, req).await?;
         wire::read_frame::<_, IpcResponse>(&mut stream).await
     };
@@ -96,8 +100,23 @@ pub async fn request_timeout(
     req: &IpcRequest,
     timeout: Duration,
 ) -> Result<IpcResponse, ClientError> {
+    request_confirmed(paths, req, timeout, false).await
+}
+
+/// [`request_timeout`] telling the daemon whether the user confirmed this request on a
+/// terminal (design D20; the daemon checks the claim against the client process).
+pub async fn request_confirmed(
+    paths: &Paths,
+    req: &IpcRequest,
+    timeout: Duration,
+    confirmed: bool,
+) -> Result<IpcResponse, ClientError> {
     let mut stream = connect(paths).await?;
+    let pre = preamble(paths, req, confirmed);
     let exchange = async {
+        if let Some(p) = &pre {
+            wire::write_frame(&mut stream, p).await?;
+        }
         wire::write_frame(&mut stream, req).await?;
         wire::read_frame::<_, IpcResponse>(&mut stream).await
     };
@@ -107,6 +126,100 @@ pub async fn request_timeout(
             "daemon did not answer within {timeout:?}"
         ))),
     }
+}
+
+/// Write `req` on a raw connection from [`connect`], with the D19 preamble when it needs
+/// one (for requests that stream, like `Forward`).
+pub async fn send(paths: &Paths, stream: &mut ClientStream, req: &IpcRequest) -> Result<()> {
+    if let Some(p) = preamble(paths, req, false) {
+        wire::write_frame(stream, &p).await?;
+    }
+    wire::write_frame(stream, req).await
+}
+
+/// The D19 preamble for a privileged request: the daemon's capability token, read from
+/// `ipc.token` (absent → no preamble: a daemon older than 0.1.3 does not know it).
+fn preamble(paths: &Paths, req: &IpcRequest, confirmed: bool) -> Option<IpcRequest> {
+    if !req.is_privileged() {
+        return None;
+    }
+    let token = std::fs::read_to_string(paths.ipc_token()).ok()?;
+    Some(IpcRequest::Auth {
+        token: token.trim().to_string(),
+        confirmed,
+    })
+}
+
+/// Create a fresh capability token for this daemon start and write it user-only.
+pub fn write_token(paths: &Paths) -> Result<String> {
+    use std::io::Write;
+    let bytes = iroh::SecretKey::generate().to_bytes();
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let path = paths.ipc_token();
+    let _ = std::fs::remove_file(&path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o
+        .open(&path)
+        .map_err(|e| anyhow::anyhow!("creating {}: {e}", path.display()))?;
+    f.write_all(token.as_bytes())?;
+    drop(f);
+    crate::trust::restrict(&path);
+    Ok(token)
+}
+
+/// The process on the other end of an IPC connection (design D19).
+#[derive(Debug, Clone, Default)]
+pub struct ClientInfo {
+    pub pid: Option<u32>,
+    /// Its executable image (Linux `/proc/<pid>/exe`, Windows `QueryFullProcessImageNameW`).
+    pub exe: Option<std::path::PathBuf>,
+    /// It has a controlling terminal (Linux; always `false` elsewhere).
+    pub tty: bool,
+}
+
+impl ClientInfo {
+    pub fn describe(&self) -> String {
+        format!(
+            "pid {} exe {}",
+            self.pid.map_or("?".into(), |p| p.to_string()),
+            self.exe
+                .as_deref()
+                .map_or("?".into(), |e| e.display().to_string())
+        )
+    }
+}
+
+/// `/proc/<pid>/exe` without the ` (deleted)` suffix of a replaced binary.
+#[cfg(target_os = "linux")]
+pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
+    let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let s = p.to_string_lossy();
+    Some(match s.strip_suffix(" (deleted)") {
+        Some(t) => t.into(),
+        None => p,
+    })
+}
+
+/// Field 7 of `/proc/<pid>/stat` (`tty_nr`) is non-zero.
+#[cfg(target_os = "linux")]
+fn has_tty(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    // state ppid pgrp session tty_nr …
+    rest.split_whitespace()
+        .nth(4)
+        .and_then(|t| t.parse::<i64>().ok())
+        .is_some_and(|t| t != 0)
 }
 
 /// Serve one client connection with `handle`.
@@ -122,7 +235,7 @@ where
     Ok(())
 }
 
-pub use sys::{ClientStream, Listener};
+pub use sys::{ClientStream, Listener, client_info};
 
 /// How long `enishi up` waits for a previous instance that holds the IPC endpoint but no
 /// longer answers (it is shutting down: `systemctl restart`, `schtasks /End` + `/Run`,
@@ -195,6 +308,30 @@ mod sys {
 
     pub type ClientStream = UnixStream;
 
+    pub fn client_info(s: &UnixStream) -> super::ClientInfo {
+        let pid = s
+            .peer_cred()
+            .ok()
+            .and_then(|c| c.pid())
+            .and_then(|p| u32::try_from(p).ok());
+        #[cfg(target_os = "linux")]
+        {
+            super::ClientInfo {
+                pid,
+                exe: pid.and_then(super::exe_of),
+                tty: pid.is_some_and(super::has_tty),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            super::ClientInfo {
+                pid,
+                exe: None,
+                tty: false,
+            }
+        }
+    }
+
     pub async fn connect(paths: &Paths) -> std::io::Result<UnixStream> {
         UnixStream::connect(paths.ipc_socket()).await
     }
@@ -256,6 +393,48 @@ mod sys {
 
     pub type ClientStream = NamedPipeClient;
 
+    pub fn client_info(s: &NamedPipeServer) -> super::ClientInfo {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::{
+                Pipes::GetNamedPipeClientProcessId,
+                Threading::{
+                    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                    QueryFullProcessImageNameW,
+                },
+            },
+        };
+        let mut pid = 0u32;
+        // SAFETY: a valid pipe handle owned by `s`, and an out pointer to a local.
+        let ok = unsafe { GetNamedPipeClientProcessId(s.as_raw_handle() as _, &mut pid) };
+        if ok == 0 || pid == 0 {
+            return super::ClientInfo::default();
+        }
+        // SAFETY: plain Win32 calls; the handle is closed below.
+        let exe = unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                None
+            } else {
+                let mut buf = vec![0u16; 32768];
+                let mut len = buf.len() as u32;
+                let r =
+                    QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+                CloseHandle(h);
+                (r != 0).then(|| {
+                    use std::os::windows::ffi::OsStringExt;
+                    std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]))
+                })
+            }
+        };
+        super::ClientInfo {
+            pid: Some(pid),
+            exe,
+            tty: false,
+        }
+    }
+
     pub async fn connect(paths: &Paths) -> std::io::Result<NamedPipeClient> {
         let name = paths.ipc_pipe_name();
         let mut tries = 0;
@@ -305,6 +484,47 @@ mod sys {
 mod tests {
     use super::*;
     use enishi_proto::exit;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identifies_the_client_process() {
+        let me = std::process::id();
+        assert_eq!(exe_of(me), std::env::current_exe().ok());
+        let _ = has_tty(me); // depends on how tests run; must not panic
+        assert!(exe_of(u32::MAX).is_none());
+    }
+
+    #[tokio::test]
+    async fn preamble_only_for_privileged_requests_with_a_token() {
+        let dir = std::env::temp_dir().join(format!("enishi-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::resolve(Some(&dir.join("enishi.toml"))).unwrap();
+        let exec = IpcRequest::Reload;
+        assert!(
+            preamble(&paths, &exec, false).is_none(),
+            "no token file: old daemon"
+        );
+        let tok = write_token(&paths).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(paths.ipc_token())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(m & 0o777, 0o600);
+        }
+        assert_eq!(
+            preamble(&paths, &exec, true),
+            Some(IpcRequest::Auth {
+                token: tok.clone(),
+                confirmed: true
+            })
+        );
+        assert!(preamble(&paths, &IpcRequest::Status { device: None }, false).is_none());
+        assert_ne!(write_token(&paths).unwrap(), tok, "fresh token per start");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn client_server_roundtrip_and_daemon_down() {
