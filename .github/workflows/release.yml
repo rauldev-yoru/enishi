@@ -1,6 +1,8 @@
 name: release
-# Tag `vX.Y.Z` (matching the workspace version) → build release binaries, attach them with
-# SHA256SUMS to a GitHub Release. Pre-release tags (`v0.1.0-rc.1`) make a pre-release.
+# Tag `vX.Y.Z` (matching the workspace version) → build release binaries, sign every asset
+# with the minisign release key (D24: secrets ENISHI_MINISIGN_SECRET_KEY +
+# ENISHI_MINISIGN_PASSWORD) and attach them, their `.minisig` files and SHA256SUMS to a
+# GitHub Release. Pre-release tags (`v0.1.0-rc.1`) make a pre-release.
 on:
   push:
     tags: ["v*"]
@@ -15,12 +17,14 @@ jobs:
           # Oldest supported runner = oldest glibc the Linux binary needs.
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            exe: enishi
-            asset: enishi-x86_64-unknown-linux-gnu
+            exes: enishi
+            assets: enishi-x86_64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            exe: enishi.exe
-            asset: enishi-x86_64-pc-windows-msvc.exe
+            # enishiw.exe: the GUI-subsystem daemon binary (no console window), built here
+            # instead of patched on each device.
+            exes: enishi.exe enishiw.exe
+            assets: enishi-x86_64-pc-windows-msvc.exe enishiw-x86_64-pc-windows-msvc.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -44,11 +48,16 @@ jobs:
         shell: bash
         run: |
           mkdir dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "dist/${{ matrix.asset }}"
+          read -ra exes <<< "${{ matrix.exes }}"
+          read -ra assets <<< "${{ matrix.assets }}"
+          for i in "${!exes[@]}"; do
+            cp "target/${{ matrix.target }}/release/${exes[$i]}" "dist/${assets[$i]}"
+          done
+          ls -l dist
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: ${{ matrix.target }}
+          path: dist/*
           if-no-files-found: error
 
   release:
@@ -57,6 +66,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -64,8 +75,29 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum enishi-* > SHA256SUMS
+          sha256sum enishi-* enishiw-* > SHA256SUMS
           cat SHA256SUMS
+      # minisign signatures (crates/enishi-sign, standard minisign format). The trusted
+      # comment binds each file name and the version, which `install`/`update` check.
+      - run: cargo build --release --locked -p enishi-sign
+      - name: Sign
+        env:
+          ENISHI_MINISIGN_SECRET_KEY: ${{ secrets.ENISHI_MINISIGN_SECRET_KEY }}
+          ENISHI_MINISIGN_PASSWORD: ${{ secrets.ENISHI_MINISIGN_PASSWORD }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$ENISHI_MINISIGN_SECRET_KEY" ]; then
+            echo "::error::secret ENISHI_MINISIGN_SECRET_KEY is not set"; exit 1
+          fi
+          # The secret must match the public key compiled into the binaries.
+          want=$(sed -n 's/^pub const RELEASE_PUBLIC_KEY: &str = "\(.*\)";/\1/p' \
+            crates/enishi/src/install/release_key.rs)
+          got=$(target/release/enishi-sign pubkey)
+          if [ -z "$want" ] || [ "$want" != "$got" ]; then
+            echo "::error::signing key does not match RELEASE_PUBLIC_KEY"; exit 1
+          fi
+          target/release/enishi-sign sign --version "$TAG" dist/enishi-* dist/enishiw-* dist/SHA256SUMS
+          ls -l dist
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

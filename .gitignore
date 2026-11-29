@@ -1,3 +1,5 @@
 target/
 *.key
 Cargo.lock.bak
+# Committed TEST-ONLY minisign key (tests / mock releases; never trusted by release builds)
+!crates/enishi/testdata/TEST-ONLY-minisign.key

@@ -7,6 +7,21 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+# Two binaries from the same sources: `enishi` (console, the CLI) and `enishiw` (Windows
+# GUI subsystem: the windowless daemon the logon task runs; identical code, design D24).
+[[bin]]
+name = "enishi"
+path = "src/main.rs"
+
+[[bin]]
+name = "enishiw"
+path = "src/enishiw.rs"
+
+[features]
+# Debug test builds only: trust the committed TEST-ONLY key instead of the release key
+# (mock releases). A release build with it fails to compile.
+test-release-key = []
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -36,3 +51,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+minisign = "0.10"

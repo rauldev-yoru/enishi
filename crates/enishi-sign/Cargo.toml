@@ -1,0 +1,13 @@
+[package]
+name = "enishi-sign"
+description = "Release-signing tool for enishi (minisign format): keygen and sign. Used by CI and tests; not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+minisign = "0.10"
