@@ -10,7 +10,7 @@ use enishi_core::{ipc, paths::Paths, wire};
 use enishi_proto::{
     exit,
     ipc::{IpcRequest, IpcResponse},
-    session::{ExecFrame, ExecRequest, MAX_CHUNK, SessionKind},
+    session::{ExecFrame, ExecRequest, MAX_CHUNK, ResumableKind, SessionKind},
 };
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt, sync::mpsc};
@@ -97,7 +97,10 @@ impl Connector for DaemonConnector {
         // handshake replay. Only a failed resume ends it (then the shim reconnects).
         let req = IpcRequest::Open {
             device,
-            header: SessionKind::Resumable(Box::new(header)),
+            header: match ResumableKind::try_from(header) {
+                Ok(k) => SessionKind::Resumable(k),
+                Err(h) => h,
+            },
         };
         let stream = ipc::open_session_or(&self.paths, &req, &legacy)
             .await

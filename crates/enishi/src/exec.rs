@@ -5,7 +5,7 @@ use enishi_core::{ipc, paths::Paths, wire};
 use enishi_proto::{
     SessionKind, exit,
     ipc::IpcRequest,
-    session::{ExecFrame, MAX_CHUNK},
+    session::{ExecFrame, MAX_CHUNK, ResumableKind},
 };
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -39,10 +39,10 @@ async fn session(paths: &Paths, req: IpcRequest) -> Result<i32, (i32, String)> {
             service,
             args,
         } => {
-            let header = SessionKind::Resumable(Box::new(SessionKind::Service {
+            let header = SessionKind::Resumable(ResumableKind::Service {
                 name: service.clone(),
                 args: args.clone(),
-            }));
+            });
             let open = IpcRequest::Open {
                 device: device.clone(),
                 header,

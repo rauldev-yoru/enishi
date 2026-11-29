@@ -92,7 +92,12 @@ pub enum SessionKind {
     /// outlives a link loss for the service's `detach_ttl`. The peer answers
     /// [`SessionAck::Resumable`] (or plain `Ok` when it does not keep this one).
     /// Exec sessions are never resumable. Only sent to peers ≥ 0.1.2.
-    Resumable(Box<SessionKind>),
+    ///
+    /// The inner kind is a [`ResumableKind`], not a `Box<SessionKind>`: a recursive type
+    /// let a ~10 KB frame of nested `Resumable` headers overflow the decoder's stack
+    /// (red team, 0.1.2). [`ResumableKind`] mirrors the first four variants with the same
+    /// indexes, so the bytes of every legitimate header are unchanged.
+    Resumable(ResumableKind),
     /// Reattach the resumable session `id` after a link loss: the peer answers
     /// [`SessionAck::Ok`] and replays its output from frame `seq` (the number of output
     /// frames the caller delivered), or `Err` when the session is gone. With `cancel` the
@@ -103,6 +108,43 @@ pub enum SessionKind {
         seq: u64,
         cancel: bool,
     },
+}
+
+/// The kinds a [`SessionKind::Resumable`] header may wrap. Same variants, in the same
+/// order (so the same postcard bytes), as the first four of [`SessionKind`], and no
+/// variant refers back to a session kind: decoding it can never recurse. A nested
+/// `Resumable`/`Resume` (index 4/5 here) is an unknown variant → a clean decode error.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum ResumableKind {
+    Exec(ExecRequest),
+    Service { name: String, args: Vec<String> },
+    Mcp(ExecRequest),
+    Tcp { service: String },
+}
+
+impl From<ResumableKind> for SessionKind {
+    fn from(k: ResumableKind) -> SessionKind {
+        match k {
+            ResumableKind::Exec(r) => SessionKind::Exec(r),
+            ResumableKind::Service { name, args } => SessionKind::Service { name, args },
+            ResumableKind::Mcp(r) => SessionKind::Mcp(r),
+            ResumableKind::Tcp { service } => SessionKind::Tcp { service },
+        }
+    }
+}
+
+impl TryFrom<SessionKind> for ResumableKind {
+    /// The header given back: `Resumable` and `Resume` cannot be wrapped.
+    type Error = SessionKind;
+    fn try_from(k: SessionKind) -> Result<ResumableKind, SessionKind> {
+        Ok(match k {
+            SessionKind::Exec(r) => ResumableKind::Exec(r),
+            SessionKind::Service { name, args } => ResumableKind::Service { name, args },
+            SessionKind::Mcp(r) => ResumableKind::Mcp(r),
+            SessionKind::Tcp { service } => ResumableKind::Tcp { service },
+            other => return Err(other),
+        })
+    }
 }
 
 /// The peer's answer to a [`SessionKind`] header.
@@ -293,7 +335,9 @@ mod tests {
             name: "pw".into(),
             args: vec![],
         };
-        rt(SessionKind::Resumable(Box::new(svc.clone())));
+        rt(SessionKind::Resumable(
+            ResumableKind::try_from(svc.clone()).unwrap(),
+        ));
         rt(SessionKind::Resume {
             id: 7,
             token: u128::MAX - 3,
@@ -313,6 +357,48 @@ mod tests {
         assert!(ExecFrame::Exit { code: 0 }.is_output());
         assert!(!ExecFrame::Ack { seq: 1 }.is_output());
         assert!(!ExecFrame::Resumed.is_output());
+    }
+
+    /// What 0.1.2 encoded as `Resumable(Box<SessionKind>)` is byte-identical now, and a
+    /// deeply nested header (red-team frame, ~10 KB) is refused without recursion.
+    #[test]
+    fn resumable_wire_compat_and_no_recursion() {
+        let svc = SessionKind::Service {
+            name: "pw".into(),
+            args: vec!["a".into()],
+        };
+        let bytes = encode(&SessionKind::Resumable(svc.clone().try_into().unwrap())).unwrap();
+        // 0.1.2 layout: variant 4 (Resumable), then the boxed SessionKind as-is.
+        let mut legacy = vec![4u8];
+        legacy.extend_from_slice(&encode(&svc).unwrap()[HEADER_LEN..]);
+        assert_eq!(bytes[HEADER_LEN..], legacy[..]);
+        for k in [
+            SessionKind::Exec(ExecRequest::default()),
+            SessionKind::Mcp(ExecRequest::default()),
+            SessionKind::Tcp {
+                service: "w".into(),
+            },
+        ] {
+            let mut legacy = vec![4u8];
+            legacy.extend_from_slice(&encode(&k).unwrap()[HEADER_LEN..]);
+            let w = SessionKind::Resumable(k.try_into().unwrap());
+            assert_eq!(encode(&w).unwrap()[HEADER_LEN..], legacy[..]);
+        }
+        // Nested: 4,4,4,…,1,"x",[] — the old decoder recursed once per byte.
+        for depth in [2usize, 100, 10_000, 500_000] {
+            let mut body = vec![4u8; depth];
+            body.extend_from_slice(&[1, 1, b'x', 0]);
+            assert!(crate::frame::decode_body::<SessionKind>(&body).is_err());
+            let mut ipc = vec![7u8, 0]; // IpcRequest::Open { device: None, header }
+            ipc.extend_from_slice(&body);
+            assert!(crate::frame::decode_body::<crate::ipc::IpcRequest>(&ipc).is_err());
+        }
+        assert!(
+            ResumableKind::try_from(SessionKind::Resumable(ResumableKind::Tcp {
+                service: "w".into()
+            }))
+            .is_err()
+        );
     }
 
     #[test]

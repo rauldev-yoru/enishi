@@ -434,7 +434,14 @@ Protocol (appended variants, so 0.1.1 peers decode everything they did before):
    `Service` and `Mcp` sessions. The peer answers `SessionAck::Resumable {id, token,
    ttl_ms}` (128-bit random token, compared in constant time) when the session's
    `detach_ttl` > 0, else plain `Ok`. Older peers get the plain header
-   (`open_session_or`), i.e. the old behaviour. **Exec sessions are never resumable**:
+   (`open_session_or`), i.e. the old behaviour. Since 0.1.3 the wrapped kind is a
+   non-recursive `ResumableKind` (`Exec | Service | Mcp | Tcp`, same variant indexes as
+   `SessionKind`), so the bytes are identical to 0.1.2's `Resumable(Box<SessionKind>)`
+   for every legitimate header — mixed 0.1.2/0.1.3 pairs interoperate — while a nested
+   `Resumable` (the red team's ~10 KB frame that overflowed the stack and aborted the
+   daemon) is now an unknown-variant decode error: the stream is closed, the daemon
+   stays up. All frames are also decoded strictly (trailing bytes after the message are
+   refused). **Exec sessions are never resumable**:
    they stay killed when the caller is gone — leaving an arbitrary command running
    unattended on a device that lost its caller is a policy change, not a transport one,
    and `exec` already has `timeout`/exit semantics built on that.

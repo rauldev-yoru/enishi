@@ -18,7 +18,7 @@ use anyhow::Result;
 use enishi_proto::{
     SessionKind, exit,
     ipc::{IpcResponse, Presence},
-    session::{ExecFrame, SessionAck},
+    session::{ExecFrame, ResumableKind, SessionAck},
 };
 use enishi_svc::exec::{self as svc, End};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -73,7 +73,7 @@ fn describe(h: &SessionKind) -> (&'static str, String) {
         SessionKind::Service { name, args } => ("service", format!("{name} {}", show(args))),
         SessionKind::Mcp(r) => ("mcp", show(&r.command)),
         SessionKind::Tcp { service } => ("tcp", service.clone()),
-        SessionKind::Resumable(inner) => describe(inner),
+        SessionKind::Resumable(_) => ("resumable", String::new()),
         SessionKind::Resume { id, .. } => ("resume", format!("{id:016x}")),
     }
 }
@@ -84,7 +84,7 @@ fn entry<'a>(dir: Direction, peer: &'a str, h: &'a SessionKind) -> Entry<'a> {
         SessionKind::Service { name, args } => Entry::service(dir, peer, name, args),
         SessionKind::Mcp(r) => Entry::mcp(dir, peer, r),
         SessionKind::Tcp { service } => Entry::service(dir, peer, service, &[]),
-        SessionKind::Resumable(inner) => entry(dir, peer, inner),
+        SessionKind::Resumable(_) => Entry::service(dir, peer, "", &[]),
         SessionKind::Resume { .. } => Entry::service(dir, peer, "", &[]),
     }
 }
@@ -228,7 +228,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (header, want_resume) = match header {
-        SessionKind::Resumable(inner) => (*inner, true),
+        SessionKind::Resumable(inner) => (inner.into(), true),
         h => (h, false),
     };
     if matches!(
@@ -274,10 +274,9 @@ where
     let ask_resume = want_resume
         && matches!(header, SessionKind::Service { .. } | SessionKind::Mcp(_))
         && supports_resume(remote_version.as_deref());
-    let wire_header = if ask_resume {
-        SessionKind::Resumable(Box::new(header.clone()))
-    } else {
-        header.clone()
+    let wire_header = match ResumableKind::try_from(header.clone()) {
+        Ok(k) if ask_resume => SessionKind::Resumable(k),
+        _ => header.clone(),
     };
 
     let open = async {
@@ -662,7 +661,7 @@ async fn serve_session(sh: Arc<Shared>, peer: Arc<Peer>, mut send: SendStream, r
             };
             return serve_resume(&sh, &peer, id, token, a).await;
         }
-        SessionKind::Resumable(inner) => (*inner, true),
+        SessionKind::Resumable(inner) => (inner.into(), true),
         h => (h, false),
     };
     let (word, what) = describe(&header);

@@ -20,6 +20,8 @@ pub enum FrameError {
         got: usize,
     },
     Codec(postcard::Error),
+    /// The body decoded with bytes left over (a malformed or smuggled frame).
+    Trailing(usize),
 }
 
 impl std::fmt::Display for FrameError {
@@ -30,6 +32,7 @@ impl std::fmt::Display for FrameError {
                 write!(f, "truncated frame ({got} of {expected} bytes)")
             }
             FrameError::Codec(e) => write!(f, "frame codec: {e}"),
+            FrameError::Trailing(n) => write!(f, "frame has {n} trailing bytes"),
         }
     }
 }
@@ -63,9 +66,14 @@ pub fn body_len(header: [u8; HEADER_LEN]) -> Result<usize, FrameError> {
     Ok(n)
 }
 
-/// Decode a frame body (without the header).
+/// Decode a frame body (without the header). The body must be exactly one message:
+/// trailing bytes are an error (every wire, IPC and pairing message goes through here).
 pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
-    Ok(postcard::from_bytes(body)?)
+    let (msg, rest) = postcard::take_from_bytes(body)?;
+    if !rest.is_empty() {
+        return Err(FrameError::Trailing(rest.len()));
+    }
+    Ok(msg)
 }
 
 /// Decode one complete frame from the start of `buf`; returns the message and bytes consumed.
@@ -137,6 +145,18 @@ mod tests {
         assert!(matches!(
             encode(&vec![0u8; MAX_FRAME + 1]),
             Err(FrameError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn trailing_bytes_are_refused() {
+        let mut bytes = encode(&CtlRequest::Ping { seq: 1 }).unwrap();
+        bytes.push(0);
+        let n = (bytes.len() - HEADER_LEN) as u32;
+        bytes[..HEADER_LEN].copy_from_slice(&n.to_be_bytes());
+        assert!(matches!(
+            decode::<CtlRequest>(&bytes),
+            Err(FrameError::Trailing(1))
         ));
     }
 

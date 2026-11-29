@@ -70,8 +70,8 @@ impl InviteCode {
         if fnv1a32(payload).to_be_bytes() != sum {
             bail!("invite code is damaged (checksum mismatch) — copy it again");
         }
-        let inv: InviteCode =
-            postcard::from_bytes(payload).context("invite code has an unknown layout")?;
+        let inv: InviteCode = enishi_proto::frame::decode_body(payload)
+            .context("invite code has an unknown layout")?;
         inv.endpoint_id()?;
         Ok(inv)
     }
