@@ -199,6 +199,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let cfg = Config::load(&paths.config_file)?;
             let key = identity::load_or_create(&paths.identity_key())?;
             let hook_paths = paths.clone();
+            // An update interrupted by a killed updater is completed (or its leftovers
+            // deleted) by the daemon it left running.
+            #[cfg(any(target_os = "linux", windows))]
+            tokio::spawn(install::update::after_daemon_start(paths.clone()));
             let hooks = enishi_core::daemon::Hooks {
                 update: Some(std::sync::Arc::new(move |order| {
                     install::update::spawn_for_peer(&hook_paths, order)

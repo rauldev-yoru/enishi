@@ -120,9 +120,15 @@ pub fn task_arguments(config: Option<&Path>) -> String {
     a
 }
 
-/// Task Scheduler 1.2 definition: at logon of `user`, interactive token (runs in the
-/// user's desktop session, only while logged on), no time limit, restart on failure,
-/// normal priority (the default 7 would make every `exec` child below-normal).
+/// How often the logon task's watchdog trigger re-runs it. With `IgnoreNew` it is a no-op
+/// while the daemon runs; if the daemon is gone (an updater killed between stop and
+/// start, a crash) it is started again within this interval (design §7).
+pub const TASK_WATCHDOG: &str = "PT1M";
+
+/// Task Scheduler 1.2 definition: at logon of `user` plus a watchdog repetition
+/// ([`TASK_WATCHDOG`]), interactive token (runs in the user's desktop session, only while
+/// logged on), one instance (`IgnoreNew`), no time limit, restart on failure, normal
+/// priority (the default 7 would make every `exec` child below-normal).
 pub fn task_xml(name: &str, user: &str, command: &Path, args: &str, workdir: &Path) -> String {
     let user = xml_escape(user);
     format!(
@@ -137,6 +143,14 @@ pub fn task_xml(name: &str, user: &str, command: &Path, args: &str, workdir: &Pa
       <Enabled>true</Enabled>
       <UserId>{user}</UserId>
     </LogonTrigger>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>{watchdog}</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
@@ -178,6 +192,7 @@ pub fn task_xml(name: &str, user: &str, command: &Path, args: &str, workdir: &Pa
 </Task>
 "#,
         name = xml_escape(name),
+        watchdog = TASK_WATCHDOG,
         command = xml_escape(&command.to_string_lossy()),
         args = xml_escape(args),
         workdir = xml_escape(&workdir.to_string_lossy()),
@@ -321,6 +336,11 @@ mod tests {
         assert!(x.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(x.contains("<RestartOnFailure>"));
+        assert!(x.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(
+            x.contains("<TimeTrigger>") && x.contains("<Interval>PT1M</Interval>"),
+            "watchdog trigger: {x}"
+        );
         assert!(x.contains(
             "<Arguments>up --log-file --config &quot;C:\\Users\\r\\my cfg\\enishi.toml&quot;</Arguments>"
         ));

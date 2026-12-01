@@ -94,13 +94,12 @@ pub fn install(ctx: &Ctx, args: &InstallArgs, previous: Option<&Manifest>) -> Re
     std::fs::create_dir_all(&prefix).with_context(|| format!("creating {}", prefix.display()))?;
     remove_stale(&prefix);
 
-    // 1. Stop the installed daemon (its exe is locked while it runs).
-    if existing.is_some() {
-        let _ = schtasks(&["/End", "/TN", &args.name]);
-    }
-    let killed = kill_by_path(&daemon);
+    // 1. Stop the installed daemon (its exe is locked while it runs): end the task and let
+    // it exit on its own; terminate only what is still running after that.
+    let task = existing.is_some().then_some(args.name.as_str());
+    let (_, waited, killed) = end_and_wait(task, &daemon);
     if killed > 0 {
-        println!("stopped the running daemon ({killed} process)");
+        println!("stopped the running daemon ({killed} process terminated after {waited:.1}s)");
     }
 
     // 2. Binaries: the CLI and the windowless daemon, both built by CI (D24: the daemon is
@@ -1010,18 +1009,66 @@ fn ancestors() -> Vec<String> {
     out
 }
 
+/// How long a stop lets the ended daemon exit on its own before terminating it.
+const RESTART_EXIT_WAIT: Duration = Duration::from_secs(10);
+
+/// `schtasks /End` (when `task` is given), then wait up to [`RESTART_EXIT_WAIT`] for every
+/// process running `daemon` (exact path) to exit; terminate the ones still running only
+/// then. (ended, seconds waited, processes terminated.)
+fn end_and_wait(task: Option<&str>, daemon: &Path) -> (bool, f64, usize) {
+    let ended = task.is_some_and(|t| schtasks(&["/End", "/TN", t]).is_ok());
+    let t0 = std::time::Instant::now();
+    let left = wait_exit_by_path(daemon, RESTART_EXIT_WAIT);
+    let killed = if left > 0 { kill_by_path(daemon) } else { 0 };
+    (ended, t0.elapsed().as_secs_f64(), killed)
+}
+
+/// Graceful stop: end the task, wait for the daemon to exit, terminate only as a fallback.
 pub fn stop(m: &Manifest) -> Result<String> {
-    let ended = schtasks(&["/End", "/TN", &m.name]).is_ok();
-    let killed = m.daemon_bin.as_deref().map(kill_by_path).unwrap_or(0);
+    let daemon = m
+        .daemon_bin
+        .as_deref()
+        .context("the install record has no daemon binary (reinstall)")?;
+    let (ended, waited, killed) = end_and_wait(Some(&m.name), daemon);
     Ok(format!(
-        "schtasks /End /TN {}{}; {killed} daemon process(es) terminated",
+        "schtasks /End /TN {}{}; daemon gone after {waited:.1}s{}",
         m.name,
-        if ended { "" } else { " (not running)" }
+        if ended { "" } else { " (not running)" },
+        if killed > 0 {
+            format!(" ({killed} process(es) terminated after {RESTART_EXIT_WAIT:?})")
+        } else {
+            String::new()
+        }
     ))
 }
 
-/// How long `enishi restart` lets the ended daemon exit on its own before killing it.
-const RESTART_EXIT_WAIT: Duration = Duration::from_secs(10);
+/// Is `pid` alive and running `exe` (exact path)?
+pub fn process_alive(pid: u32, exe: &Path) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, STILL_ACTIVE},
+        System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+    };
+    let want = exe.to_string_lossy().to_lowercase();
+    // SAFETY: plain Win32 calls; the handle is closed below.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let same = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+            != 0
+            && String::from_utf16_lossy(&buf[..len as usize]).to_lowercase() == want;
+        CloseHandle(h);
+        running && same
+    }
+}
 
 /// `schtasks /End` returns before the daemon has exited, and a `/Run` meanwhile starts an
 /// instance that finds the old one still holding the IPC pipe (bug #12): wait for the
@@ -1031,11 +1078,7 @@ pub fn restart(m: &Manifest) -> Result<String> {
         .daemon_bin
         .as_deref()
         .context("the install record has no daemon binary (reinstall)")?;
-    let ended = schtasks(&["/End", "/TN", &m.name]).is_ok();
-    let t0 = std::time::Instant::now();
-    let left = wait_exit_by_path(daemon, RESTART_EXIT_WAIT);
-    let killed = if left > 0 { kill_by_path(daemon) } else { 0 };
-    let waited = t0.elapsed().as_secs_f64();
+    let (ended, waited, killed) = end_and_wait(Some(&m.name), daemon);
     schtasks(&["/Run", "/TN", &m.name]).context("starting the task")?;
     Ok(format!(
         "schtasks /End /TN {n}{}; old daemon gone after {waited:.1}s{}; schtasks /Run /TN {n}",
@@ -1107,10 +1150,24 @@ pub fn delete_task(name: &str) {
 /// Start `exe args` outside the daemon's lifetime: broken away from every job object
 /// (suspended first, to check it really left them all), else via a one-shot scheduled
 /// task that deletes itself.
-pub fn spawn_detached(exe: &Path, args: &[String], _log: &Path, unit: &str) -> Result<String> {
-    let why = match spawn_breakaway(exe, args) {
-        Ok(()) => return Ok("process broken away from the daemon's job objects".into()),
-        Err(e) => format!("{e:#}"),
+/// (`_post`: Linux only — Windows recovers through the logon task's watchdog trigger and
+/// the restarted daemon, design §7.)
+pub fn spawn_detached(
+    exe: &Path,
+    args: &[String],
+    _log: &Path,
+    unit: &str,
+    _post: &[String],
+) -> Result<String> {
+    // Testing only: take the one-shot task path even when breakaway would work (it is the
+    // path a daemon-started update takes: Task Scheduler's job forbids breakaway).
+    let force_task = std::env::var_os("ENISHI_UPDATE_VIA_TASK").is_some_and(|v| v == "1");
+    let why = match force_task {
+        true => "ENISHI_UPDATE_VIA_TASK=1 (testing)".to_string(),
+        false => match spawn_breakaway(exe, args) {
+            Ok(()) => return Ok("process broken away from the daemon's job objects".into()),
+            Err(e) => format!("{e:#}"),
+        },
     };
     let mut a: Vec<String> = args.to_vec();
     a.extend(["--task".into(), unit.into()]);

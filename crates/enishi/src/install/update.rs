@@ -78,11 +78,20 @@ pub struct UpdateArgs {
     /// Testing only: fail stage 2 at stop|swap|start|health (also `ENISHI_UPDATE_FAIL_AT`).
     #[arg(long, hide = true)]
     pub fail_at: Option<String>,
+    /// Testing only: make stage 2 hang (so a test can kill it) right after
+    /// stopped|swapped|started|rolling_back (also `ENISHI_UPDATE_HANG_AT`).
+    #[arg(long, hide = true)]
+    pub hang_at: Option<String>,
+    /// Internal: finish or roll back an update whose updater died (Linux: the updater
+    /// unit's `ExecStopPost`), then clean the staging dir. Idempotent.
+    #[arg(long, hide = true)]
+    pub recover: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
+    #[default]
     Running,
     Done,
     Failed,
@@ -100,7 +109,7 @@ pub struct Phase {
 }
 
 /// `update.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub id: String,
     pub name: String,
@@ -115,6 +124,15 @@ pub struct Status {
     pub phases: Vec<Phase>,
     #[serde(default)]
     pub error: Option<String>,
+    /// The detached updater (stage 2) process, so a recovery can tell it died.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updater_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updater_exe: Option<PathBuf>,
+    /// Installed file → its backup, written before the daemon is stopped (the recovery
+    /// journal: what to put back if the update cannot be completed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Status {
@@ -124,6 +142,10 @@ impl Status {
 
     fn last_at(&self) -> u64 {
         self.phases.last().map(|p| p.at).unwrap_or(0)
+    }
+
+    fn reached(&self, phase: &str) -> bool {
+        self.phases.iter().any(|p| p.phase == phase)
     }
 }
 
@@ -278,8 +300,16 @@ pub async fn run(paths: &Paths, device: Option<String>, mut args: UpdateArgs) ->
             .ok()
             .filter(|v| !v.is_empty());
     }
+    if args.hang_at.is_none() {
+        args.hang_at = std::env::var("ENISHI_UPDATE_HANG_AT")
+            .ok()
+            .filter(|v| !v.is_empty());
+    }
     if args.stage2 {
         return stage2(paths, args).await;
+    }
+    if args.recover {
+        return recover(paths, args).await;
     }
     if let Some(d) = device {
         if args.allow_unsigned {
@@ -403,16 +433,49 @@ pub fn remove_staging(name: &str) {
     }
 }
 
-const NEW_EXE: &str = if cfg!(windows) {
-    "enishi-new.exe"
-} else {
-    "enishi-new"
-};
-const UPDATER_EXE: &str = if cfg!(windows) {
-    "enishi-updater.exe"
-} else {
-    "enishi-updater"
-};
+/// The staged new binary: the release asset's own name (and, for a release, its exact
+/// bytes — the published, signed hash), never a renamed copy.
+fn staged_path(stage: &Path) -> Result<PathBuf> {
+    Ok(stage.join(fetch::asset_name()?))
+}
+
+/// The process that runs stage 2: the staged NEW binary itself (Windows: its windowless
+/// `enishiw…` companion), so no extra copy of any executable is written.
+fn updater_of(new_path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        super::gui_companion(new_path).unwrap_or_else(|| new_path.to_path_buf())
+    } else {
+        new_path.to_path_buf()
+    }
+}
+
+/// Delete everything in the staging dir (staged binaries, backups, legacy updater
+/// copies such as the `enishi-updater.exe` of ≤ 0.1.3-rc.2). A file still in use (Windows: the updater that is exiting) stays; returns
+/// what could not be deleted. Only call it when no update is running.
+pub fn cleanup_staging(name: &str) -> Vec<PathBuf> {
+    let Ok(dir) = staging_dir(name) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut left = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let r = if p.is_dir() {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+        if r.is_err() && p.exists() {
+            left.push(p);
+        }
+    }
+    if left.is_empty() {
+        let _ = std::fs::remove_dir(&dir);
+    }
+    left
+}
 
 /// `<bin> --version` → `0.1.1`.
 fn probe_version(bin: &Path) -> Result<String> {
@@ -466,6 +529,7 @@ async fn stage1(
         source: String::new(),
         phases: Vec::new(),
         error: None,
+        ..Default::default()
     };
     let mut tr = Tracker::resume(ipaths, &id, fresh, interactive)?;
     if interactive {
@@ -509,9 +573,11 @@ async fn prepare_and_detach(
     origin: &str,
     tr: &mut Tracker,
 ) -> Result<Detached> {
+    // No update is running (checked by the caller): drop leftovers of earlier ones.
+    cleanup_staging(&m.name);
     let stage = staging_dir(&m.name)?;
     std::fs::create_dir_all(&stage).with_context(|| format!("creating {}", stage.display()))?;
-    let new_path = stage.join(NEW_EXE);
+    let new_path = staged_path(&stage)?;
 
     // 1. Source — nothing is staged unless it is signed by the release key (or, for
     // --from-file, explicitly allowed unsigned with local consent).
@@ -604,20 +670,11 @@ async fn prepare_and_detach(
     }
     tr.phase("verified", format!("runs as enishi {version}"));
 
-    // 3. The updater: a copy of this binary, so the installed one can be replaced (and,
-    // on Windows, windowless so a scheduled task shows no console).
-    let updater = stage.join(UPDATER_EXE);
-    let exe = std::env::current_exe().context("cannot locate the running enishi binary")?;
-    // Windows: the GUI-subsystem build next to it (`enishiw.exe`) when there is one.
-    #[cfg(windows)]
-    let exe = super::gui_companion(&exe)
-        .filter(|g| g.is_file())
-        .unwrap_or(exe);
-    let me = std::fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?;
-    if !super::same_file(&exe, &updater) {
-        let _ = std::fs::remove_file(&updater);
-        super::copy_atomic(&me, &updater)?;
-    }
+    // 3. The updater is the staged new binary itself (Windows: its windowless `enishiw`
+    // companion): no renamed copy of any executable, and the bytes of a release are the
+    // published signed asset (design §7, "update robustness"). Stage 2's command line is a
+    // stable contract between versions: only optional flags are ever added.
+    let updater = updater_of(&new_path);
 
     // 4. Detach.
     let grace = if origin == "local" { 1000 } else { 2000 };
@@ -640,12 +697,23 @@ async fn prepare_and_detach(
     if let Some(f) = &args.fail_at {
         a.extend(["--fail-at".into(), f.clone()]);
     }
-    let unit = format!(
-        "{}-update-{}",
-        m.name,
-        tr.st.id.split('-').next().unwrap_or("x")
-    );
-    let method = platform::spawn_detached(&updater, &a, &ipaths.update_log(), &unit)
+    if let Some(h) = &args.hang_at {
+        a.extend(["--hang-at".into(), h.clone()]);
+    }
+    // Run by the platform when the updater exits for ANY reason, killed included (Linux:
+    // the transient unit's ExecStopPost): completes or rolls back, then cleans up.
+    let recover: Vec<String> = vec![
+        "--config".into(),
+        ipaths.config_file.to_string_lossy().into_owned(),
+        "update".into(),
+        "--recover".into(),
+        "--name".into(),
+        m.name.clone(),
+        "--id".into(),
+        tr.st.id.clone(),
+    ];
+    let unit = updater_unit(&m.name, &tr.st.id);
+    let method = platform::spawn_detached(&updater, &a, &ipaths.update_log(), &unit, &recover)
         .context("starting the detached updater")?;
     tr.phase("detached", method.clone());
     Ok(Detached::Started(method))
@@ -926,6 +994,7 @@ pub fn spawn_for_peer(paths: &Paths, order: UpdateOrder) -> Result<String, Strin
             source: String::new(),
             phases: Vec::new(),
             error: None,
+            ..Default::default()
         },
         false,
     )
@@ -999,6 +1068,12 @@ pub fn spawn_for_peer(paths: &Paths, order: UpdateOrder) -> Result<String, Strin
 }
 
 /// Stage 2: the detached updater.
+///
+/// Order: back up → stop → swap → start → health check; on a failure after the stop,
+/// roll back. Every step is journaled in `update.json` (with this process's pid and the
+/// backups) BEFORE it happens, so if this process is killed at any point (Defender, a
+/// crash, a logoff) a later [`recover`] / [`after_daemon_start`] can finish or undo it —
+/// see design §7 "Update robustness".
 async fn stage2(paths: &Paths, args: UpdateArgs) -> Result<ExitCode> {
     platform::redirect_stdio(&paths.update_log());
     let name = args.name.clone().context("--stage2 needs --name")?;
@@ -1024,17 +1099,20 @@ async fn stage2(paths: &Paths, args: UpdateArgs) -> Result<ExitCode> {
             from_version: m.version.clone(),
             to_version: Some(expect.clone()),
             source: format!("file {}", new_path.display()),
-            phases: Vec::new(),
-            error: None,
+            ..Default::default()
         },
         false,
     )?;
+    tr.st.updater_pid = Some(std::process::id());
+    tr.st.updater_exe = std::env::current_exe().ok();
+    let _ = tr.save();
     tr.log(&format!(
         "stage 2: pid {} — {}",
         std::process::id(),
         platform::diagnostics()
     ));
     let stage = staging_dir(&name)?;
+    let hang = args.hang_at.as_deref();
     let code = match swap(
         paths,
         &m,
@@ -1042,6 +1120,7 @@ async fn stage2(paths: &Paths, args: UpdateArgs) -> Result<ExitCode> {
         &expect,
         &stage,
         args.fail_at.as_deref(),
+        hang,
         &mut tr,
     )
     .await
@@ -1058,11 +1137,11 @@ async fn stage2(paths: &Paths, args: UpdateArgs) -> Result<ExitCode> {
             tr.end(State::Failed, "failed", format!("{e:#} (daemon untouched)"));
             ExitCode::FAILURE
         }
-        Err(Failure::AfterStop(e, backup)) => {
+        Err(Failure::AfterStop(e)) => {
             let e = format!("{e:#}");
             tr.st.error = Some(e.clone());
             tr.phase("rolling_back", e);
-            match rollback(paths, &m, &backup).await {
+            match rollback(paths, &m, &tr.st.backup.clone(), hang, &mut tr).await {
                 Ok(r) => tr.end(
                     State::RolledBack,
                     "rolled_back",
@@ -1073,8 +1152,19 @@ async fn stage2(paths: &Paths, args: UpdateArgs) -> Result<ExitCode> {
             ExitCode::FAILURE
         }
     };
-    let _ = std::fs::remove_file(&new_path);
-    let _ = std::fs::remove_dir_all(stage.join("backup"));
+    // Everything staged goes, this updater included where the OS allows it (Linux). On
+    // Windows the running updater image stays locked until this process exits: the
+    // restarted daemon deletes it a moment later (`after_daemon_start`).
+    let left = cleanup_staging(&name);
+    if !left.is_empty() {
+        tr.log(&format!(
+            "left for the daemon to delete once this updater exits: {}",
+            left.iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if let Some(task) = &args.task {
         platform::delete_task(task);
     }
@@ -1083,7 +1173,7 @@ async fn stage2(paths: &Paths, args: UpdateArgs) -> Result<ExitCode> {
 
 enum Failure {
     BeforeStop(anyhow::Error),
-    AfterStop(anyhow::Error, Vec<(PathBuf, PathBuf)>),
+    AfterStop(anyhow::Error),
 }
 
 fn fail_point(fail_at: Option<&str>, here: &str) -> Result<()> {
@@ -1093,6 +1183,19 @@ fn fail_point(fail_at: Option<&str>, here: &str) -> Result<()> {
     Ok(())
 }
 
+/// Testing only (`ENISHI_UPDATE_HANG_AT`): stop here for an hour so a test can kill the
+/// updater at this exact point.
+fn hang_point(hang_at: Option<&str>, here: &str, tr: &Tracker) {
+    if hang_at == Some(here) {
+        tr.log(&format!(
+            "testing: hanging after {here} (ENISHI_UPDATE_HANG_AT), pid {}",
+            std::process::id()
+        ));
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn swap(
     paths: &Paths,
     m: &Manifest,
@@ -1100,26 +1203,34 @@ async fn swap(
     expect: &str,
     stage: &Path,
     fail_at: Option<&str>,
+    hang_at: Option<&str>,
     tr: &mut Tracker,
 ) -> Result<StatusReport, Failure> {
-    // Back up what is installed (pairs of installed → backup).
+    // Back up what is installed and journal it BEFORE touching the daemon.
     let backup_dir = stage.join("backup");
-    let mut backup = Vec::new();
-    let prep = (|| -> Result<()> {
+    let prep = (|| -> Result<Vec<(PathBuf, PathBuf)>> {
         if !new_path.exists() {
             bail!("{} is gone", new_path.display());
         }
         std::fs::create_dir_all(&backup_dir)?;
+        let mut backup = Vec::new();
         for f in std::iter::once(&m.bin).chain(m.daemon_bin.as_ref()) {
             let b = backup_dir.join(f.file_name().context("binary has no file name")?);
             std::fs::copy(f, &b)
                 .with_context(|| format!("backing up {} to {}", f.display(), b.display()))?;
             backup.push((f.clone(), b));
         }
-        fail_point(fail_at, "stop")
+        fail_point(fail_at, "stop")?;
+        Ok(backup)
     })();
-    if let Err(e) = prep {
-        return Err(Failure::BeforeStop(e));
+    match prep {
+        Ok(b) => {
+            tr.st.backup = b;
+            if let Err(e) = tr.save() {
+                return Err(Failure::BeforeStop(e.context("journaling the backup")));
+            }
+        }
+        Err(e) => return Err(Failure::BeforeStop(e)),
     }
 
     let stopped = platform::stop(m);
@@ -1130,7 +1241,8 @@ async fn swap(
             Err(e) => format!("{e:#} (continuing)"),
         },
     );
-    let after = |e: anyhow::Error| Failure::AfterStop(e, backup.clone());
+    hang_point(hang_at, "stopped", tr);
+    let after = Failure::AfterStop;
 
     let ctx = Ctx {
         pinned_config: m.config.clone(),
@@ -1156,38 +1268,72 @@ async fn swap(
         format!("{} is enishi {expect}", nm.bin.display()),
     );
     fail_point(fail_at, "swap").map_err(after)?;
+    hang_point(hang_at, "swapped", tr);
 
     let started = platform::start(&nm).map_err(after)?;
     tr.phase("started", started);
     fail_point(fail_at, "start").map_err(after)?;
+    hang_point(hang_at, "started", tr);
 
-    let r = wait_version(paths, Some(expect), HEALTH_TIMEOUT)
+    let r = wait_healthy(paths, &nm, expect, &m.version)
         .await
         .map_err(after)?;
     fail_point(fail_at, "health").map_err(after)?;
     Ok(r)
 }
 
-/// Put the backed-up binaries and the old record back, then start the daemon again.
+/// Wait for the daemon to answer as `want`. If it answers as `old` instead, an old
+/// instance was started meanwhile (Windows: the logon task's watchdog trigger fired
+/// between stop and start): restart it once onto the installed binary.
+async fn wait_healthy(paths: &Paths, m: &Manifest, want: &str, old: &str) -> Result<StatusReport> {
+    match wait_version(paths, Some(want), Some(old), HEALTH_TIMEOUT).await {
+        Err(e) if want != old && format!("{e:#}").contains(STALE_INSTANCE) => {
+            platform::restart(m).context("restarting a stale daemon instance")?;
+            wait_version(paths, Some(want), None, HEALTH_TIMEOUT).await
+        }
+        r => r,
+    }
+}
+
+/// Put the backed-up binaries and the old record back, then start the daemon again and
+/// wait for it to answer as the old version.
 async fn rollback(
     paths: &Paths,
     m: &Manifest,
     backup: &[(PathBuf, PathBuf)],
+    hang_at: Option<&str>,
+    tr: &mut Tracker,
 ) -> Result<StatusReport> {
     let _ = platform::stop(m);
-    for (dst, b) in backup {
-        let bytes = std::fs::read(b).with_context(|| format!("reading backup {}", b.display()))?;
-        platform::put(&bytes, dst)?;
-    }
+    hang_point(hang_at, "rolling_back", tr);
+    restore(backup)?;
     m.save()?;
     platform::start(m)?;
-    wait_version(paths, None, HEALTH_TIMEOUT).await
+    let to = tr.st.to_version.clone().unwrap_or_default();
+    wait_healthy(paths, m, &m.version, &to).await
 }
 
-/// Wait until the local daemon answers (with `want` as its version, if given).
+/// Write back every backed-up file whose content differs (a running image is moved aside
+/// on Windows).
+fn restore(backup: &[(PathBuf, PathBuf)]) -> Result<()> {
+    for (dst, b) in backup {
+        let bytes = std::fs::read(b).with_context(|| format!("reading backup {}", b.display()))?;
+        if std::fs::read(dst).is_ok_and(|cur| cur == bytes) {
+            continue;
+        }
+        platform::put(&bytes, dst)?;
+    }
+    Ok(())
+}
+
+const STALE_INSTANCE: &str = "a stale instance answers";
+
+/// Wait until the local daemon answers (with `want` as its version, if given). An answer
+/// as `stale` ends the wait at once with an error containing [`STALE_INSTANCE`].
 async fn wait_version(
     paths: &Paths,
     want: Option<&str>,
+    stale: Option<&str>,
     timeout: Duration,
 ) -> Result<StatusReport> {
     let t0 = Instant::now();
@@ -1203,6 +1349,14 @@ async fn wait_version(
             if want.is_none_or(|w| w == r.version) {
                 return Ok(r);
             }
+            // Give a just-started instance a moment: the old one may still be exiting.
+            if stale == Some(r.version.as_str()) && t0.elapsed() > Duration::from_secs(5) {
+                bail!(
+                    "{STALE_INSTANCE} (enishi {}), expected {}",
+                    r.version,
+                    want.unwrap_or("?")
+                );
+            }
             last = Some(r.version);
         }
         if t0.elapsed() > timeout {
@@ -1215,6 +1369,234 @@ async fn wait_version(
             }
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Is the updater recorded in `st` still running? Without a recorded pid (an updater
+/// older than 0.1.3, or one killed before it recorded itself) it counts as alive until
+/// the record goes stale.
+fn updater_alive(st: &Status) -> bool {
+    match (st.updater_pid, &st.updater_exe) {
+        (Some(pid), Some(exe)) => pid != std::process::id() && platform::process_alive(pid, exe),
+        _ => now_ms().saturating_sub(st.last_at()) < STALE_MS,
+    }
+}
+
+/// The transient unit / one-shot task that runs stage 2 of update `id`.
+fn updater_unit(name: &str, id: &str) -> String {
+    format!("{name}-update-{}", id.split('-').next().unwrap_or("x"))
+}
+
+/// The last phase the updater itself reached.
+fn last_step(st: &Status) -> String {
+    st.phases
+        .iter()
+        .rev()
+        .find(|p| p.phase != "recovering")
+        .map(|p| p.phase.clone())
+        .unwrap_or_default()
+}
+
+/// What a recovery found running.
+enum Running {
+    /// The daemon answers with this version.
+    Version(String),
+    /// No daemon answers, even after trying to start it.
+    Nothing,
+}
+
+/// Finish an update whose updater died, given what runs now. Never stops a daemon that
+/// answers: the device keeps whatever works, and the record and the files on disk are made
+/// to agree with it.
+async fn settle(paths: &Paths, tr: &mut Tracker, running: Running, in_daemon: bool) -> Result<()> {
+    let name = tr.st.name.clone();
+    let from = tr.st.from_version.clone();
+    let to = tr.st.to_version.clone().unwrap_or_default();
+    let last = last_step(&tr.st);
+    let swapped = tr.st.reached("swapped");
+    // A killed updater never deleted its one-shot task (Windows; no-op on Linux).
+    platform::delete_task(&updater_unit(&name, &tr.st.id));
+    let who = if in_daemon {
+        "the restarted daemon"
+    } else {
+        "the recovery"
+    };
+    let set_version = |v: &str| -> Result<()> {
+        if let Some(mut m) = Manifest::load(&name)? {
+            m.version = v.to_string();
+            m.save()?;
+        }
+        Ok(())
+    };
+    match running {
+        Running::Version(v) if swapped && v == to => {
+            set_version(&v)?;
+            tr.end(
+                State::Done,
+                "done",
+                format!(
+                    "completed by {who}: the updater stopped after `{last}`, the new daemon answers as enishi {v}"
+                ),
+            );
+        }
+        Running::Version(v) if v == from => {
+            restore(&tr.st.backup.clone())?;
+            set_version(&v)?;
+            let (state, phase) = if swapped {
+                (State::RolledBack, "rolled_back")
+            } else {
+                (State::Failed, "failed")
+            };
+            tr.end(
+                state,
+                phase,
+                format!(
+                    "the updater stopped after `{last}`; {who} kept enishi {v} (previous binaries in place)"
+                ),
+            );
+        }
+        Running::Version(v) => {
+            tr.end(
+                State::Failed,
+                "failed",
+                format!(
+                    "the updater stopped after `{last}`; the daemon answers as enishi {v} (expected {to} or {from})"
+                ),
+            );
+        }
+        Running::Nothing => {
+            // Only the out-of-daemon recovery gets here: put the old binaries back.
+            let m = Manifest::load(&name)?
+                .with_context(|| format!("no install record for {name:?}"))?;
+            let _ = platform::stop(&m);
+            let res = async {
+                restore(&tr.st.backup.clone())?;
+                set_version(&from)?;
+                let mut m = m.clone();
+                m.version = from.clone();
+                platform::start(&m)?;
+                wait_version(paths, Some(&from), None, HEALTH_TIMEOUT).await
+            }
+            .await;
+            match res {
+                Ok(r) => tr.end(
+                    State::RolledBack,
+                    "rolled_back",
+                    format!(
+                        "the updater stopped after `{last}` and no daemon answered; {who} restored the previous binaries, daemon answers: {}",
+                        describe(&r)
+                    ),
+                ),
+                Err(e) => tr.end(State::RollbackFailed, "rollback_failed", format!("{e:#}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `update --recover` (Linux: the updater unit's ExecStopPost, i.e. right after the
+/// updater exits for any reason): finish or roll back an interrupted update, make sure a
+/// daemon runs, then clean the staging dir.
+async fn recover(paths: &Paths, args: UpdateArgs) -> Result<ExitCode> {
+    let name = args.name.clone().context("--recover needs --name")?;
+    let Some(st) = read_status(paths) else {
+        cleanup_staging(&name);
+        return Ok(ExitCode::SUCCESS);
+    };
+    if st.finished() || args.id.as_ref().is_some_and(|id| *id != st.id) {
+        if !st.finished() {
+            return Ok(ExitCode::SUCCESS); // another update runs now
+        }
+        cleanup_staging(&name);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if updater_alive(&st) && st.updater_pid.is_some() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut tr = Tracker {
+        file: paths.update_status(),
+        log: paths.update_log(),
+        st,
+        echo: false,
+    };
+    let last = last_step(&tr.st);
+    tr.phase(
+        "recovering",
+        format!(
+            "the updater (pid {}) exited without finishing after `{last}`",
+            tr.st.updater_pid.map_or("?".into(), |p| p.to_string())
+        ),
+    );
+    let mut running = running_version(paths).await;
+    if running.is_none()
+        && let Some(m) = Manifest::load(&name)?
+    {
+        // Stopped mid-update: start whatever is installed and see what answers.
+        match platform::start(&m) {
+            Ok(d) => tr.log(&format!("recovery: {d}")),
+            Err(e) => tr.log(&format!("recovery: start failed: {e:#}")),
+        }
+        running = wait_version(paths, None, None, HEALTH_TIMEOUT)
+            .await
+            .ok()
+            .map(|r| r.version);
+    }
+    let running = running.map_or(Running::Nothing, Running::Version);
+    settle(paths, &mut tr, running, false).await?;
+    cleanup_staging(&name);
+    Ok(result_code(&tr.st))
+}
+
+/// Daemon start hook (`enishi up` of an installed daemon): if the last update is still
+/// marked running, wait while its updater lives; when it is gone without finishing
+/// (killed), complete the record from this daemon's point of view — it runs and answers,
+/// so it never needs to be stopped. Then delete the staging dir (on Windows the updater's
+/// own image can only go once it has exited).
+pub async fn after_daemon_start(paths: Paths) {
+    let Some(m) = own_install() else { return };
+    let Ok(ip) = instance_paths(&m) else { return };
+    if ip.config_file != paths.config_file {
+        return;
+    }
+    let me = env!("CARGO_PKG_VERSION");
+    let t0 = Instant::now();
+    // Let this daemon bind its IPC endpoint first.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    loop {
+        let st = read_status(&ip);
+        match st {
+            Some(st) if !st.finished() => {
+                // Leave a fresh record to the updater's own recovery (Linux ExecStopPost).
+                let quiet = now_ms().saturating_sub(st.last_at()) > 5_000;
+                if quiet && !updater_alive(&st) {
+                    let answers = running_version(&ip).await;
+                    if answers.as_deref() == Some(me) {
+                        let mut tr = Tracker {
+                            file: ip.update_status(),
+                            log: ip.update_log(),
+                            st,
+                            echo: false,
+                        };
+                        tr.phase("recovering", "the updater is gone; this daemon is up");
+                        if let Err(e) =
+                            settle(&ip, &mut tr, Running::Version(me.into()), true).await
+                        {
+                            tr.log(&format!("recovery by the daemon failed: {e:#}"));
+                        }
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                if cleanup_staging(&m.name).is_empty() {
+                    return;
+                }
+            }
+        }
+        if t0.elapsed() > Duration::from_secs(20 * 60) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -1433,6 +1815,7 @@ mod tests {
                 detail: String::new(),
             }],
             error: Some("boom".into()),
+            ..Default::default()
         };
         let j = serde_json::to_string(&s).unwrap();
         assert!(j.contains("\"rolled_back\""), "{j}");
@@ -1441,6 +1824,55 @@ mod tests {
         assert!(s.finished());
         assert_eq!(result_code(&s), ExitCode::FAILURE);
         assert_eq!(clock(3_723_004), "01:02:03.004Z");
+    }
+
+    #[test]
+    fn journal_is_compatible_and_tells_a_dead_updater() {
+        // An update.json written by ≤ 0.1.3-rc.2 (no journal fields) still parses.
+        let old = r#"{"id":"a-1","name":"enishi","origin":"peer:server","state":"running","from_version":"0.1.3-rc.1","to_version":"0.1.3-rc.2","source":"x","phases":[{"phase":"stopped","at":1}],"error":null}"#;
+        let mut st: Status = serde_json::from_str(old).unwrap();
+        assert!(st.backup.is_empty() && st.updater_pid.is_none());
+        // No pid recorded: alive until the record is stale.
+        assert!(!updater_alive(&st), "phase at t=1 is long stale");
+        st.phases[0].at = now_ms();
+        assert!(
+            updater_alive(&st),
+            "fresh record without a pid counts as alive"
+        );
+        // A recorded pid that runs another image, or this process itself: not the updater.
+        st.updater_pid = Some(std::process::id());
+        st.updater_exe = std::env::current_exe().ok();
+        assert!(!updater_alive(&st), "a recovery never waits for itself");
+        st.updater_pid = Some(u32::MAX - 1);
+        assert!(!updater_alive(&st), "dead pid");
+        // The journal round-trips; recovering phases are not the updater's last step.
+        st.backup = vec![("/i/enishi".into(), "/s/backup/enishi".into())];
+        st.phases.push(Phase {
+            phase: "recovering".into(),
+            at: now_ms(),
+            detail: String::new(),
+        });
+        let j = serde_json::to_string(&st).unwrap();
+        assert_eq!(serde_json::from_str::<Status>(&j).unwrap(), st);
+        assert_eq!(last_step(&st), "stopped");
+        assert!(st.reached("stopped") && !st.reached("swapped"));
+        assert_eq!(updater_unit("enishi", "1a2b-99"), "enishi-update-1a2b");
+    }
+
+    #[test]
+    fn staged_updater_is_the_release_asset() {
+        let d = Path::new("/x/update/enishi");
+        let new = staged_path(d).unwrap();
+        assert_eq!(new.file_name(), Some(fetch::asset_name().unwrap().as_ref()));
+        let up = updater_of(&new);
+        if cfg!(windows) {
+            assert_eq!(
+                up.file_name(),
+                Some(std::ffi::OsStr::new("enishiw-x86_64-pc-windows-msvc.exe"))
+            );
+        } else {
+            assert_eq!(up, new);
+        }
     }
 
     #[test]
@@ -1466,6 +1898,7 @@ mod tests {
             source: String::new(),
             phases: vec![],
             error: None,
+            ..Default::default()
         };
         let mut t = Tracker::create(&paths, fresh("a"), false).unwrap();
         t.phase("downloaded", "x");

@@ -406,18 +406,40 @@ pub fn diagnostics() -> String {
 
 pub fn delete_task(_name: &str) {}
 
+/// Is `pid` alive and running `exe` (a replaced binary shows as `… (deleted)`)?
+pub fn process_alive(pid: u32, exe: &Path) -> bool {
+    enishi_core::ipc::exe_of(pid).is_some_and(|e| e == exe)
+}
+
 /// Start `exe args` outside the caller's (and so the daemon's) cgroup: a transient
 /// `systemd-run --user` service; without it, a new session via `setsid -f` (which escapes
 /// the process group but not the cgroup — enough when the caller is not in the unit).
-pub fn spawn_detached(exe: &Path, args: &[String], log: &Path, unit: &str) -> Result<String> {
+/// `post` (non-empty): `exe post…` runs as the unit's `ExecStopPost`, i.e. by systemd
+/// after `exe` exits for any reason — killed included (the update recovery).
+pub fn spawn_detached(
+    exe: &Path,
+    args: &[String],
+    log: &Path,
+    unit: &str,
+    post: &[String],
+) -> Result<String> {
     let mut cmd = Command::new("systemd-run");
     cmd.args(["--user", "--collect", "--quiet"])
-        .arg(format!("--unit={unit}"))
-        .arg(format!(
-            "--property=StandardOutput=append:{}",
-            log.display()
-        ))
-        .arg(format!("--property=StandardError=append:{}", log.display()));
+        .arg(format!("--unit={unit}"));
+    if !post.is_empty() {
+        let line = std::iter::once(exe.to_string_lossy().into_owned())
+            .chain(post.iter().cloned())
+            .map(|a| render::sd_exec_arg(&a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // `-`: a missing file (the updater deleted itself after a normal end) is no error.
+        cmd.arg(format!("--property=ExecStopPost=-{line}"));
+    }
+    cmd.arg(format!(
+        "--property=StandardOutput=append:{}",
+        log.display()
+    ))
+    .arg(format!("--property=StandardError=append:{}", log.display()));
     // The user manager's environment may lack what located the install.
     for k in [
         "HOME",

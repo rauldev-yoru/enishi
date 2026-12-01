@@ -340,7 +340,7 @@ async fn restart_installed(m: &Manifest, ipaths: &Paths) -> Result<ExitCode> {
         // restart to a copy outside the daemon's unit / job.
         let unit = format!("{}-restart-{}", m.name, std::process::id());
         let a: Vec<String> = vec!["restart".into(), "--name".into(), m.name.clone()];
-        let method = platform::spawn_detached(&m.bin, &a, &ipaths.log_file(), &unit)
+        let method = platform::spawn_detached(&m.bin, &a, &ipaths.log_file(), &unit, &[])
             .context("starting the detached restart")?;
         println!(
             "restarting {} from outside the daemon ({method}); this session ends now, the \
