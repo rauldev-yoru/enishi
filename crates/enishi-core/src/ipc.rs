@@ -181,16 +181,25 @@ pub struct ClientInfo {
     pub exe: Option<std::path::PathBuf>,
     /// It has a controlling terminal (Linux; always `false` elsewhere).
     pub tty: bool,
+    /// It descends from this daemon, i.e. it runs inside a session a peer opened here
+    /// (`exec`, a service, transparent MCP). Such a client never gives local consent
+    /// (design D20). Best effort: a process that detached from its parent is not seen.
+    pub remote_session: bool,
 }
 
 impl ClientInfo {
     pub fn describe(&self) -> String {
         format!(
-            "pid {} exe {}",
+            "pid {} exe {}{}",
             self.pid.map_or("?".into(), |p| p.to_string()),
             self.exe
                 .as_deref()
-                .map_or("?".into(), |e| e.display().to_string())
+                .map_or("?".into(), |e| e.display().to_string()),
+            if self.remote_session {
+                " (inside a remote peer's session)"
+            } else {
+                ""
+            }
         )
     }
 }
@@ -204,6 +213,83 @@ pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
         Some(t) => t.into(),
         None => p,
     })
+}
+
+/// Does `pid` descend from this process (walking parent pids, at most 64 levels)?
+pub fn descends_from_me(pid: u32) -> bool {
+    let me = std::process::id();
+    let parents = parent_map();
+    let mut cur = pid;
+    for _ in 0..64 {
+        let Some(&pp) = parents.get(&cur) else {
+            return false;
+        };
+        if pp == me {
+            return true;
+        }
+        if pp == 0 || pp == cur {
+            return false;
+        }
+        cur = pp;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn parent_map() -> std::collections::HashMap<u32, u32> {
+    let mut m = std::collections::HashMap::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return m;
+    };
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        if let Some(pp) = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok())
+        {
+            m.insert(pid, pp);
+        }
+    }
+    m
+}
+
+#[cfg(windows)]
+fn parent_map() -> std::collections::HashMap<u32, u32> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+    let mut m = std::collections::HashMap::new();
+    // SAFETY: snapshot handle checked and closed; entry sized as required.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return m;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more {
+            m.insert(e.th32ProcessID, e.th32ParentProcessID);
+            more = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    m
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn parent_map() -> std::collections::HashMap<u32, u32> {
+    std::collections::HashMap::new()
 }
 
 /// Field 7 of `/proc/<pid>/stat` (`tty_nr`) is non-zero.
@@ -320,6 +406,7 @@ mod sys {
                 pid,
                 exe: pid.and_then(super::exe_of),
                 tty: pid.is_some_and(super::has_tty),
+                remote_session: pid.is_some_and(super::descends_from_me),
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -328,6 +415,7 @@ mod sys {
                 pid,
                 exe: None,
                 tty: false,
+                remote_session: false,
             }
         }
     }
@@ -432,6 +520,7 @@ mod sys {
             pid: Some(pid),
             exe,
             tty: false,
+            remote_session: super::descends_from_me(pid),
         }
     }
 
@@ -492,6 +581,33 @@ mod tests {
         assert_eq!(exe_of(me), std::env::current_exe().ok());
         let _ = has_tty(me); // depends on how tests run; must not panic
         assert!(exe_of(u32::MAX).is_none());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn children_and_grandchildren_are_remote_sessions() {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; true"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(descends_from_me(child.id()), "direct child");
+        let grandchild = parent_map()
+            .into_iter()
+            .find(|&(_, pp)| pp == child.id())
+            .map(|(p, _)| p)
+            .expect("the shell spawned a grandchild");
+        assert!(descends_from_me(grandchild), "grandchild");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!descends_from_me(std::process::id()), "not itself");
+        assert!(!descends_from_me(u32::MAX), "unknown pid");
     }
 
     #[tokio::test]

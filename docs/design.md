@@ -665,7 +665,14 @@ Activation needs an explicit local confirmation:
   only if the client process has a controlling terminal (`/proc/<pid>/stat` `tty_nr`).
   Windows: the CLI does not ask; the daemon shows a native Yes/No dialog (`MessageBoxW`,
   top-most, default No) in the user's session with the list and the requesting pid/exe; no
-  answer in 120 s → refused.
+  answer in 120 s → refused. The dialog says plainly that it widens what a paired device may
+  do and to click Yes only if the user just ran the command.
+- A request from a process that descends from the daemon — i.e. it runs inside a session
+  a peer opened here (`exec`, a service, transparent MCP) — never gets a prompt or a
+  dialog: it is refused as not interactive and stays pending, and the audit marks the
+  client as "inside a remote peer's session". Found in the rc.1 field test: a peer with
+  only `exec` ran `enishi grant <itself> --mcp` and the dialog popped up on the user's
+  desktop; one habitual click on Yes escalated it.
 - `enishi grant …`, `service add/import` edit the file, reload, and if that left anything
   pending run the same approval (one prompt / dialog); non-interactive → printed as pending.
 - `enishi pair invite` / `pair join` ask once (Linux terminal prompt / Windows dialog) before
@@ -680,6 +687,10 @@ level), or (b) write `trust.toml` itself and restart the daemon (or delete it: t
 start re-bootstraps from the file). D20 removes the *silent IPC/reload path* the red team
 used and makes the attack visible (prompt/dialog, audit, log); protecting `trust.toml` from
 the user's own processes needs OS secure storage or a privileged helper (future, with D22).
+The remote-session check walks parent pids, so a peer with `exec` can still escape it by
+detaching a process from its parent (e.g. `schtasks`, WMI `Win32_Process Create`,
+`systemd-run`) and then needs the user to click Yes: `exec = true` remains a full-trust
+grant (a shell as the user), the check stops the casual and the agent-driven path.
 
 Wire/compat: `IpcRequest::{Auth, TrustStatus, TrustApprove}`, `IpcResponse::Trust` are
 appended variants; `ReloadReport.pending` and `Paired.pending` are appended fields (a

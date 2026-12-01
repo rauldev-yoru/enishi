@@ -571,10 +571,23 @@ impl Shared {
         confirmed: bool,
         summary: String,
     ) -> Consent {
+        if client.remote_session {
+            return Consent::NotInteractive(
+                "requested from inside a remote peer's session (exec/service on this device): \
+                 the change stays pending; approve it yourself with `enishi trust approve` in \
+                 a local terminal"
+                    .into(),
+            );
+        }
         #[cfg(windows)]
         {
             let _ = confirmed;
-            let text = format!("{summary}\n\nRequested by {}.\n\nAllow?", client.describe());
+            let text = format!(
+                "{summary}\n\nThis widens what a paired device may do on this computer.\n\
+                 Only click Yes if YOU just ran `enishi trust approve`, `enishi grant` or \
+                 `enishi pair` here yourself.\n\nRequested by {}.\n\nAllow?",
+                client.describe()
+            );
             let ask = tokio::task::spawn_blocking(move || dialog(&text));
             match tokio::time::timeout(Duration::from_secs(120), ask).await {
                 Ok(Ok(true)) => Consent::Granted,
