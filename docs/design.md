@@ -597,7 +597,7 @@ device, disk or backup; (A6) supply chain (release assets, installer).
 | S11 | Revocation: removing a peer needs a config edit + reload on each device; no command, and no way to tell the other devices a key is compromised | Partial | §6.1 |
 | S12 | Audit log: plain JSONL, writable by the user, no rotation (2.4 MB after two weeks), 0644 (dir is 0700) | Partial | `audit.rs` |
 | S13 | Discovery/relay: iroh `presets::N0` (public n0 relays + DNS discovery); relays see only ciphertext, ids stay authenticated, but n0 learns which ids talk and when | Accepted (metadata) | `daemon.rs:797` |
-| S14 | Windows reputation: unsigned binary, `enishiw.exe` patched locally (unique hash), quarantined by Defender ML (`Bearfoos.A!ml`) | Partial (0.1.3, D24): `enishiw.exe` is built in CI (own GUI-subsystem bin target) and published as a signed asset, so every device runs the same, submittable hash; no Authenticode yet (SignPath later) | `crates/enishi/src/enishiw.rs`, `release.yml` |
+| S14 | Windows reputation: unsigned binary, `enishiw.exe` patched locally (unique hash), quarantined by Defender ML (`Bearfoos.A!ml`) | Partial (0.1.3, D24): `enishiw.exe` is built in CI (own GUI-subsystem bin target) and published as a signed asset, so every device runs the same, submittable hash; no Authenticode yet (SignPath later). **Incident 2026-12-01:** during the rc.1→rc.2 remote update Defender (`Behavior:Win32/Execution.A!ml`) quarantined the staged updater `%LOCALAPPDATA%\enishi\update\enishi\enishi-updater.exe` (a renamed copy of the running binary, started by a one-shot task under svchost, killing and swapping binaries) 4 s after the update had finished; mid-update it would have left the PC without a daemon. 0.1.3 (§7 "Update robustness"): the updater is the staged release asset itself (`enishiw-x86_64-pc-windows-msvc.exe`, the published signed hash, no renamed copy), the old daemon is ended gracefully (kill only after 10 s), nothing executable stays in the staging dir, and a killed updater is recovered automatically. No AV exclusion is added or needed | `crates/enishi/src/enishiw.rs`, `release.yml`, `install/update.rs` |
 
 **Decisions** (option (a) chosen for all, see §10; the others are kept for context):
 
@@ -742,6 +742,14 @@ passed by env instead of a tty). The **trusted comment** — covered by the sign
   one it installs as is (the user chose to run it). `install` from inside the daemon (an
   `exec` child) goes through `update --from-file`, so it needs the signature.
 
+**The updater runs only verified bytes.** Stage 2 is executed from the staged file only
+after the checks above passed (signature, version probe); it is the release asset itself
+under its own name (Windows: the signed `enishiw-x86_64-pc-windows-msvc.exe`), so the
+process that stops and replaces the daemon has the published, signed hash instead of a
+locally renamed copy (0.1.3, §7 "Update robustness"). A recovery after a killed updater
+(`update --recover`, the daemon's start hook) only ever restores the backups it journaled
+or keeps what is already installed — it never fetches or verifies anything new.
+
 **Bootstrap limit.** `install.sh` verifies the signature itself when `minisign` is
 installed; `install.ps1` cannot (PowerShell has no minisign) and relies on the binary's
 own check. A tampered first download can skip its own check, so the **first install's
@@ -803,7 +811,9 @@ stderr). `enishi logs [-n N] [-f]` prints/follows it across rotations.
 **Windows**
 - The daemon must run **in the user's interactive session**, not as a service (session 0
   can't touch the desktop). It is a **logon scheduled task** (`schtasks /Create /XML`,
-  Task Scheduler 1.2 schema): `LogonTrigger` for the current user, `InteractiveToken`
+  Task Scheduler 1.2 schema): `LogonTrigger` for the current user plus (0.1.3) a watchdog
+  `TimeTrigger` repeating every minute (a no-op while the daemon runs, thanks to
+  `IgnoreNew`; restarts it within a minute if it is gone — §7 "Update robustness"), `InteractiveToken`
   (runs only while the user is logged on, in session 1+, no stored password),
   `LeastPrivilege`, `ExecutionTimeLimit PT0S`, `RestartOnFailure` every 1 min (999×),
   `MultipleInstancesPolicy IgnoreNew`, battery restrictions off, priority 5 (normal —
@@ -894,27 +904,36 @@ therefore runs in two stages (D17):
    this OS's asset(s) and check them against the release's `SHA256SUMS` and their minisign
    signatures (§6.5; `--from-file`: signature next to the file or a locally confirmed
    `--allow-unsigned`); stage them in
-   `<data dir>/enishi/update/<name>/` and probe it (`--version` must print `enishi <ver>`,
-   matching the tag and the signed version); copy itself next to it as the updater (Windows:
-   the `enishiw.exe` next to the running binary when present, so no console window even
-   under Task Scheduler); then launch stage 2 **outside the daemon's
+   `<data dir>/enishi/update/<name>/` **under the release asset's own name**
+   (`enishi-x86_64-unknown-linux-gnu`, `enishi[w]-x86_64-pc-windows-msvc.exe`) and probe it
+   (`--version` must print `enishi <ver>`, matching the tag and the signed version). The
+   **updater is that staged new binary** (Windows: its windowless `enishiw…` companion, so no
+   console window even under Task Scheduler) — since 0.1.3 no copy of the running binary is
+   made (before: `enishi-updater.exe`); then launch stage 2 **outside the daemon's
    lifetime**:
    - Linux: `systemd-run --user --collect --unit=<name>-update-<id>` (its own transient
-     unit, so outside the daemon's cgroup; output appended to `update.log`); fallback
-     `setsid -f` when systemd-run is unavailable.
+     unit, so outside the daemon's cgroup; output appended to `update.log`) with
+     `ExecStopPost=-<updater> update --recover` (see below); fallback `setsid -f` when
+     systemd-run is unavailable.
    - Windows: `CreateProcess` with `CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS |
      CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, created suspended and resumed only if
      `IsProcessInJob` says it left every job (the `exec` job sets
      `JOB_OBJECT_LIMIT_BREAKAWAY_OK`; Task Scheduler's own job may not allow it). Otherwise a
      one-shot scheduled task `<name>-update-<id>` (no trigger, interactive token, 30 min limit)
      runs the updater, which deletes the task when done.
-2. **Stage 2** (detached, `update --stage2`): back up the installed binaries, stop the daemon
-   (`systemctl --user stop` / `schtasks /End` + kill by exact image path), install the staged
-   binary with the normal install code (`--no-start`, firewall untouched), start the daemon and
-   wait (30 s) until it answers over IPC **with the new version**. Any failure after the stop
-   → **rollback**: restore the backed-up binaries and the old install record, start the
-   daemon again and wait for it. Stage 2 waits 1–2 s before stopping so the caller (an `exec`
-   session, a remote ack) gets its answer first.
+2. **Stage 2** (detached, `update --stage2`): back up the installed binaries and journal the
+   backups and its own pid/image in `update.json`, stop the daemon (`systemctl --user stop` /
+   `schtasks /End`, wait up to 10 s for the daemon image to exit, terminate it by exact image
+   path only if it is still there), install the staged binary with the normal install code
+   (`--no-start`, firewall untouched), start the daemon and wait (30 s) until it answers over
+   IPC **with the new version** (an instance answering with the old version — the watchdog
+   trigger fired between stop and start — is restarted once). Any failure after the stop →
+   **rollback**: restore the backed-up binaries and the old install record, start the daemon
+   again and wait for the old version. Stage 2 waits 1–2 s before stopping so the caller (an
+   `exec` session, a remote ack) gets its answer first. At the end it deletes the staging dir
+   (Windows: its own running image is deleted by the restarted daemon a moment later).
+   Stage 2's command line is a contract between versions (the old version's stage 1 starts
+   the new version's stage 2): flags are only ever added, optional.
 
 Both stages write `update.json` next to the config (id, origin `local` / `exec` / `peer:<name>`,
 from/to version, source, state `running|done|failed|rolled_back|rollback_failed`, and a phase
@@ -934,7 +953,65 @@ the command returns when the update with that id reaches a final state (exit 0 o
 `--push` (sending the caller's binary over a stream instead of downloading on the device) is
 not implemented yet; `--from-file` with a path on the device covers offline devices.
 `ENISHI_RELEASES_API` / `ENISHI_RELEASES_URL` override the GitHub endpoints (mirrors, tests);
-`ENISHI_UPDATE_FAIL_AT=stop|swap|start|health` makes stage 2 fail on purpose (tests only).
+`ENISHI_UPDATE_FAIL_AT=stop|swap|start|health` makes stage 2 fail on purpose and
+`ENISHI_UPDATE_HANG_AT=stopped|swapped|started|rolling_back` makes it hang there so a test can
+kill it; `ENISHI_UPDATE_VIA_TASK=1` forces the Windows one-shot-task path (tests only).
+
+**Update robustness: a killed updater (0.1.3).** The updater can die at any point — the
+2026-12-01 incident (§6.2 S14) was Defender quarantining it seconds after it finished; a
+crash, logoff or OOM kill are the same case. Kill points and what happens:
+
+| Killed … | Left behind | Recovery | Final state |
+|---|---|---|---|
+| before the stop (staging, grace) | daemon untouched | Linux: `ExecStopPost` marks it `failed`. Windows: the record stays `running` until stale (15 min) | old version, running |
+| after stop, before swap | **no daemon**, old binaries | Linux: `ExecStopPost` → `update --recover` starts the unit at once. Windows: the logon task's watchdog trigger (every 1 min) starts it | old version; record `failed` |
+| during the swap (Windows: CLI swapped, daemon not) | no daemon, mixed binaries | as above; the started old daemon puts the backed-up CLI back | old version; `failed`/`rolled_back` |
+| after swap, before start | no daemon, new binaries | as above → the new daemon starts | new version; record `done` (completed by the recovery / the daemon) |
+| during the health check | new daemon running (or failing) | Linux: recover sees it answer → `done`; no answer in 30 s → restore backups, start old → `rolled_back`. Windows: the new daemon's start hook marks `done` | new if it answers, else old |
+| during the rollback (after its stop) | no daemon, new or old binaries | Linux: recover starts what is installed; if it does not answer, restores the backups. Windows: watchdog trigger starts what is installed | whatever answers (new, if it is healthy after all; else old on Linux) |
+
+Mechanisms, chosen as the smallest set that covers every row without a second resident
+process:
+
+1. **Journal.** `update.json` already had the phase timeline; it now also records the
+   updater's pid and image (`updater_pid`, `updater_exe`) and the backups
+   (installed → backup) *before* the daemon is stopped. "Updater dead" = that pid no longer
+   runs that image.
+2. **Recovery decision** (`settle`, never stops a daemon that answers): the daemon answers
+   with the new version and the swap was journaled → `done` (install record set to the new
+   version); answers with the old version → put back every backed-up file whose content
+   differs, record the old version, `rolled_back` (`failed` if the swap never happened);
+   nothing answers → restore the backups, start, wait for the old version.
+3. **Who runs it.** Linux: systemd itself — the updater's transient unit has
+   `ExecStopPost=-<updater> update --recover --name N --id ID`, which systemd runs whenever
+   the updater exits, SIGKILL included (after a normal end it finds the record final and
+   only cleans up). Windows has no equivalent of `ExecStopPost` for a killed process, and
+   Task Scheduler's `RestartOnFailure` only reacts to a task that fails to *launch*, not to a
+   process ended by AV or by `/End`; so the **logon task gains a watchdog trigger** (a time
+   trigger repeating every minute, `MultipleInstancesPolicy=IgnoreNew`): while the daemon
+   runs it is a no-op; if no daemon runs it starts the installed one within ≤ 60 s. Both
+   platforms: the daemon, at start (`enishi up` of an installed daemon), watches the record
+   for up to 20 min; when the updater is gone without finishing (and the record has been
+   quiet for 5 s, leaving the first move to `ExecStopPost`) it settles from its own point of
+   view (it runs and answers) — this is what completes Windows updates and the Linux
+   `setsid` fallback, and it deletes the one-shot task a killed updater could not delete.
+4. **Leftovers.** The staging dir is emptied at the end of every update (success, failure,
+   rollback, recovery); on Windows the updater's own image is deleted by the daemon once the
+   updater has exited; a new update first deletes anything an older version left (the
+   ≤ rc.2 `enishi-updater.exe`).
+
+Considered and rejected: staging inside the install dir (it would only help while an AV
+exclusion exists, and the goal is to need none); an atomic "swap before stop" on Windows (the
+old daemon keeps running from the renamed image, so an updater killed there leaves the update
+silently half-done with nobody to notice); a separate resident watchdog process (one more
+persistent windowless process is exactly the profile AV dislikes; the trigger is the same
+logon task). Residual: Windows double fault — the updater is killed during the rollback of a
+new version that cannot run at all: the watchdog keeps starting the broken binary and nothing
+restores the backup (the binary passed its signature and `--version` probe on this device
+first, so this needs a broken signed release plus a killed updater). The watchdog also
+restarts a daemon the user stopped with `schtasks /End`; disable the task (`schtasks /Change
+/TN enishi /DISABLE`) or `enishi uninstall` to really stop it. Updaters ≤ 0.1.3-rc.2 started
+by an old stage 1 still copy `enishi-updater.exe` (the new daemon deletes it afterwards).
 
 ## 8. Repository layout
 
@@ -983,8 +1060,8 @@ and minisign signatures (§6.5, §7).
 | **D13** | Transparent MCP (`enishi mcp -d dev -- cmd…`) needs its own grant `mcp = true` (`McpPolicy`, same enum as `ExecPolicy`, one `authorize_mcp`). `exec = true` does not imply it: `exec` is for humans/scripts with a shell, `mcp` is what an agent config may trigger unattended; keeping them apart lets a device allow one without the other (and later allowlist MCP packages only). Published services keep working with services grants alone. |
 | **D14** | TCP forwarding: `kind = "tcp"` services (`target`), one QUIC bi-stream per TCP connection on the warm stream connection, connect-before-ack, half-close preserved, fast fail while the peer is offline with the listener kept. Listeners live in the daemon (`enishi forward` holds one for its lifetime; `[forwards.*]` for the daemon's). |
 | **D15** | Packaging is the binary itself: `enishi install/uninstall` per user (systemd user unit / logon scheduled task + user PATH), no admin except the Private-only firewall rule, which install sets automatically with one UAC prompt before the daemon first listens (decline → still works outbound; Linux: offered sudo for firewalld/ufw); idempotent re-install = upgrade; an install record makes uninstall exact. Windows runs a GUI-subsystem build (`enishiw.exe`; built by CI and shipped as its own asset since 0.1.3, D24 — previously a locally patched copy) so the daemon never has a console window. The service logs to a 5 MiB-rotated file in the config dir (`enishi logs`). |
-| **D16** | Remote update needs its own grant `[grants.<peer>] update = true` (default deny, `enishi grant <peer> --update`, one `authorize_update`). `exec = true` does not imply it: exec can already run an installer, but `update` is a narrow, audited capability (fixed binary source, checksum, rollback) that a device may want to give a peer that has no shell at all. `update --status` needs the same grant. |
-| **D17** | Updates never run inside the daemon's lifetime: stage 1 verifies and stages, stage 2 is detached (Linux: transient `systemd-run --user` unit, fallback `setsid -f`; Windows: job breakaway checked with `IsProcessInJob`, fallback one-shot scheduled task) and owns stop → swap → start → health check (new version over IPC), rolling back to the backed-up binary and record on any failure after the stop. Progress is a phase timeline in `update.json` (+ `update.log`), which is also what a remote caller polls. |
+| **D16** | Remote update needs its own grant `[grants.<peer>] update = true` (default deny, `enishi grant <peer> --update`, one `authorize_update`). `exec = true` does not imply it: exec can already run an installer, but `update` is a narrow, audited capability (fixed binary source, checksum, rollback) that a device may want to give a peer that has no shell at all. `update --status` needs the same grant. A recovery of a killed updater (§7) needs no peer and no grant: it runs on the device itself, and its phases (`recovering` → final state) show up in the same `update --status` a remote caller polls. |
+| **D17** | Updates never run inside the daemon's lifetime: stage 1 verifies and stages, stage 2 is detached (Linux: transient `systemd-run --user` unit, fallback `setsid -f`; Windows: job breakaway checked with `IsProcessInJob`, fallback one-shot scheduled task) and owns stop → swap → start → health check (new version over IPC), rolling back to the backed-up binary and record on any failure after the stop. Progress is a phase timeline in `update.json` (+ `update.log`), which is also what a remote caller polls. Since 0.1.3 the updater is the staged release asset itself, `update.json` is also the recovery journal (updater pid, backups), and a killed updater is finished or rolled back automatically (Linux `ExecStopPost`, Windows logon-task watchdog trigger, daemon start hook — §7 "Update robustness"). |
 | **D18** | Service sessions survive link loss: the serving side detaches (process kept for `detach_ttl`, default 10 min, `0` = off; output into a bounded numbered replay buffer, stdin paused) and the caller daemon resumes the same process with `{id, token, seq}` on reconnect; input/output are acked both ways so nothing is lost or duplicated. Fallback (expired / peer restarted / overflow) is the old respawn + handshake replay. Exec stays non-resumable. The MCP shim keeps in-flight requests up to 30 s and fails new ones fast while detached (§5.1). |
 | **D19** | Local IPC is authenticated: the daemon resolves the client process (peer credentials / pipe client PID) and requires an enishi executable (its own, `enishi`/`enishiw` next to it, or the installed CLI), plus a per-daemon-start local capability token (0600 / user-only ACL) for `exec`, `run`/`open` (mcp, services), `forward`, `update`, pairing, `reload` and `trust approve`; read-only requests stay open. Every privileged request is audited with pid + exe. Raises the cost for same-user malware and makes attempts auditable; it is not a complete defence against it (§6.4). Implemented in 0.1.3. |
 | **D20** | Widening trust needs local consent: the daemon runs with `enishi.toml` ∩ the approved `trust.toml`; new peers, changed peer ids, wider `exec`/`mcp`/`update`/`services`, new service `allow` entries and changed service commands stay pending until `enishi trust approve` (terminal prompt checked against the client's controlling tty on Linux; daemon-shown dialog on Windows); `grant`/`service`/`pair` pass through the same single confirmation; narrowing applies at once. Implemented in 0.1.3 (§6.4). |

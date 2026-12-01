@@ -20,8 +20,33 @@ All notable changes to enishi are documented here. The format follows
 - `enishi install` verifies a `.minisig` found next to the binary (the installers download
   it) and refuses a bad one.
 
+### Fixed
+
+- **A killed updater can no longer leave a device without a daemon.** On 2026-12-01
+  Microsoft Defender quarantined the Windows updater seconds after an rc update finished;
+  killed a little earlier (after stopping the daemon), it would have left the PC with no
+  daemon. `update.json` is now also a recovery journal (updater pid, backups written before
+  the stop), and an interrupted update is completed or rolled back automatically: Linux via
+  the updater unit's `ExecStopPost=… update --recover`; Windows via a watchdog trigger on the
+  logon task (repeats every minute, a no-op while the daemon runs) plus the daemon's start
+  hook, which settles the record (new version kept if it answers, else the backups put
+  back). Verified by killing the updater after stop, after swap, during the health check
+  and during the rollback on Linux and Windows (design §7 "Update robustness").
+- `enishi trust approve` (and `grant`/`reload` that leave changes pending) run inside a
+  remote peer's session no longer says "Confirm in the enishi dialog on this desktop…": the
+  CLI checks its own ancestry against the daemon's pid (from the IPC connection) and says
+  that approval needs a person at the device.
+
 ### Changed
 
+- **The updater is the staged release asset itself** (`enishi-x86_64-unknown-linux-gnu`,
+  Windows `enishiw-x86_64-pc-windows-msvc.exe` — the published, signed hash), not a renamed
+  copy of the running binary (`enishi-updater.exe`); the staging dir is emptied after every
+  update (success, failure, rollback, recovery) and leftovers of older versions are deleted.
+- Windows: stopping the daemon for an update or `install` ends the task and waits up to
+  10 s for it to exit; it is terminated only if still running after that.
+- Windows: the logon task has a second trigger, a 1-minute watchdog (`IgnoreNew`). A daemon
+  stopped with `schtasks /End` comes back within a minute; disable the task to keep it off.
 - **Windows: `enishiw.exe` is built by CI** (second bin target with the GUI subsystem) and
   published as `enishiw-x86_64-pc-windows-msvc.exe`, signed and in `SHA256SUMS`; `install`
   takes the `enishiw…exe` next to the CLI instead of patching the PE header locally (one
