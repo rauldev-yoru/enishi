@@ -63,7 +63,16 @@ pub async fn approve(paths: &Paths) -> Result<ExitCode> {
     for p in &report.pending {
         eprintln!("  {p}");
     }
-    let confirmed = if DIALOG {
+    let confirmed = if ipc::inside_remote_session(paths).await {
+        // The daemon refuses consent from here (D20) whatever this process claims; say so
+        // instead of pointing at a dialog or prompt that will never appear.
+        eprintln!(
+            "This runs inside a remote peer's session (exec/service of this device's daemon): \
+             trust changes need a person at this device — run `enishi trust approve` in a \
+             local terminal there."
+        );
+        false
+    } else if DIALOG {
         eprintln!("Confirm in the enishi dialog on this desktop…");
         false
     } else {

@@ -217,7 +217,12 @@ pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
 
 /// Does `pid` descend from this process (walking parent pids, at most 64 levels)?
 pub fn descends_from_me(pid: u32) -> bool {
-    let me = std::process::id();
+    descends_from(pid, std::process::id())
+}
+
+/// Does `pid` descend from `ancestor` (walking parent pids, at most 64 levels)?
+fn descends_from(pid: u32, ancestor: u32) -> bool {
+    let me = ancestor;
     let parents = parent_map();
     let mut cur = pid;
     for _ in 0..64 {
@@ -323,6 +328,27 @@ where
 
 pub use sys::{ClientStream, Listener, client_info};
 
+/// Client side of the daemon's D20 check: does this process run inside a session the local
+/// daemon opened for a peer (`exec`, a service)? Asks the daemon's process id from the IPC
+/// connection itself (unix `SO_PEERCRED`, Windows `GetNamedPipeServerProcessId`) and walks
+/// this process's ancestry the same way the daemon does. `false` when it cannot tell.
+pub async fn inside_remote_session(paths: &Paths) -> bool {
+    let Ok(mut stream) = sys::connect(paths).await else {
+        return false;
+    };
+    let Some(server) = sys::server_pid(&stream) else {
+        return false;
+    };
+    // A complete, harmless exchange so the daemon sees a normal client.
+    let req = IpcRequest::Status { device: None };
+    let _ = tokio::time::timeout(CLIENT_TIMEOUT, async {
+        wire::write_frame(&mut stream, &req).await?;
+        wire::read_frame::<_, IpcResponse>(&mut stream).await
+    })
+    .await;
+    descends_from(std::process::id(), server)
+}
+
 /// How long `enishi up` waits for a previous instance that holds the IPC endpoint but no
 /// longer answers (it is shutting down: `systemctl restart`, `schtasks /End` + `/Run`,
 /// bug #12) before giving up.
@@ -418,6 +444,13 @@ mod sys {
                 remote_session: false,
             }
         }
+    }
+
+    pub fn server_pid(s: &UnixStream) -> Option<u32> {
+        s.peer_cred()
+            .ok()
+            .and_then(|c| c.pid())
+            .and_then(|p| u32::try_from(p).ok())
     }
 
     pub async fn connect(paths: &Paths) -> std::io::Result<UnixStream> {
@@ -524,6 +557,15 @@ mod sys {
         }
     }
 
+    pub fn server_pid(s: &NamedPipeClient) -> Option<u32> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+        let mut pid = 0u32;
+        // SAFETY: a valid pipe handle owned by `s`, and an out pointer to a local.
+        let ok = unsafe { GetNamedPipeServerProcessId(s.as_raw_handle() as _, &mut pid) };
+        (ok != 0 && pid != 0).then_some(pid)
+    }
+
     pub async fn connect(paths: &Paths) -> std::io::Result<NamedPipeClient> {
         let name = paths.ipc_pipe_name();
         let mut tries = 0;
@@ -608,6 +650,37 @@ mod tests {
         let _ = child.wait();
         assert!(!descends_from_me(std::process::id()), "not itself");
         assert!(!descends_from_me(u32::MAX), "unknown pid");
+    }
+
+    #[tokio::test]
+    async fn client_learns_the_daemon_pid_and_its_own_ancestry() {
+        let dir = std::env::temp_dir().join(format!("enishi-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::resolve(Some(&dir.join("enishi.toml"))).unwrap();
+        assert!(
+            !inside_remote_session(&paths).await,
+            "no daemon: cannot tell"
+        );
+        let mut l = Listener::bind(&paths).await.unwrap();
+        let server = tokio::spawn(async move {
+            let raw = l.accept().await.unwrap();
+            let _ = serve_one(raw, |_| IpcResponse::ExecStarted).await; // hangs up without a frame
+            let s = l.accept().await.unwrap();
+            serve_one(s, |req| {
+                assert_eq!(req, IpcRequest::Status { device: None });
+                IpcResponse::ExecStarted
+            })
+            .await
+            .unwrap();
+        });
+        // The "daemon" is this very process: the client sees its pid…
+        let s = sys::connect(&paths).await.unwrap();
+        assert_eq!(sys::server_pid(&s), Some(std::process::id()));
+        drop(s);
+        // …and is not inside one of its sessions (a process is not its own descendant).
+        assert!(!inside_remote_session(&paths).await);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
