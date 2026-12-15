@@ -298,7 +298,7 @@ addrs = ["100.71.180.5:7802"] # optional hints (Tailscale/LAN); discovery otherw
 
 # What this device publishes, and to whom
 [services.fs]
-command = ["node", "C:/…/server-filesystem/dist/index.js", "C:/Users/raulr/Projects"]
+command = ["node", "C:/…/server-filesystem/dist/index.js", "C:/Users/me/Projects"]
 kind = "mcp"                  # mcp | stdio (default) | tcp (with target = "host:port")
 allow = ["server"]            # peer names
 allow_args = false
@@ -1071,3 +1071,322 @@ and minisign signatures (§6.5, §7).
 | **D24** | Signed releases: assets signed with minisign (key in CI secret / offline), verified by `install`/`update` with the public key compiled in; `SHA256SUMS` stays for transport integrity; `enishiw.exe` is built in CI as a GUI-subsystem binary (no local PE patching); Authenticode via SignPath later. Implemented in 0.1.3 (§6.5): the trusted comment binds asset name + version; `--from-file` needs a signature or a locally confirmed, audited `--allow-unsigned` (never from a peer/exec); first-install trust root stays GitHub + TLS. |
 | **D25** | Resource limits per peer: concurrent sessions/streams, detached sessions total, and pair attempts per minute per id/address. |
 | **D26** | Audit trail: size-based rotation, 0600, append-only hash chain so tampering is detectable. |
+| **D27** | `push` and `launch` are built-in generic primitives of the service layer (own CLI commands and grants), not a service convention and not caller helpers over `exec` (§11). |
+| **D28** | `enishi -d <dev> push <src>… --to <dir>` with `cp` semantics (`src/.` copies contents), `--no-clobber`, `--exclude`, `--follow-symlinks`, `--json`, `--dry-run` (§11.2). |
+| **D29** | Push travels as a new appended `SessionKind::Push` on stream/1 (never resumable): the peer checks limits and free space before the ack, extracts a tar stream in-process through a per-entry filter and answers with a JSON summary; uncompressed by default (§11.2). |
+| **D30** | Per-file temp + rename; a running exe/DLL on Windows is renamed aside to `.old-<ms>` as `install` does; strict entry filter (no `..`, absolute/drive/UNC paths, ADS, reserved names, links, devices; resolved parent stays inside `--to`; enishi's own dirs refused), size/entry caps, no `--mirror`, re-running an interrupted push is idempotent (§11.2). |
+| **D31** | Own grant `push = true \| { roots = [...] }`, default deny, not implied by `exec`, widened only through D20 consent, one audit line per push (§11.2). |
+| **D32** | `enishi -d <dev> launch …` (`--show`, `--wait-window`, `--tag`, `--json` → pid / window / mechanism), `stop <pid\|--tag>` (graceful close, then kill) and `launch --list` as appended `CtlRequest` variants; a persistent launch registry limits `stop` to this peer's launches (pid + creation time + image) (§11.3). |
+| **D33** | Leaving the session: Windows tries job breakaway → `explorer.exe` as parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`, to be measured under the logon task before implementation) → in-process WMI create, never a scheduled task; default show mode no-activate (best effort), never triggers UAC (reports elevation-required). Linux: `systemd-run --user` transient unit with the GUI environment, fallback `setsid -f` (§11.3). |
+| **D34** | Own `launch` grant shaped like `ExecPolicy` (D21 program rules + env filter), also required for `stop`/`--list`; the D20 remote-session check treats registry processes and their descendants as remote; enishi's own binaries are refused as launch targets; `grant` warns when push roots overlap launch rules; launch/stop audited (§11.3). |
+| **D35** | Ships in 0.1.7: after 0.1.6, before the full red-team re-run, which then also covers S15–S17. Callers keep their `exec`-based helpers until then (§11.4). |
+
+## 11. `push` and `launch` (decided D27–D35 — implementation scheduled for 0.1.7)
+
+Two capabilities that agents and scripts already build on top of `exec` today, with
+glue that is slow, platform-specific and invisible to grants and audit:
+
+1. **Push files/directories to a peer.** Today: `tar czf - <dir> | enishi -d pc exec --raw
+   --cwd <dest> -- tar.exe -xzf -` (≈ 0.5–1.3 s per push on a LAN, needs `tar` on both
+   sides, gives no per-file result, cannot replace a running executable).
+2. **Launch a GUI app in the peer's interactive user session** so that it outlives the
+   call. An `exec` child cannot do this: it lives in the session's job object / process
+   group and is killed when the session ends (§3.3). Today a caller detaches it by hand
+   (WMI `Win32_Process.Create` from PowerShell on Windows), gets a pid back by parsing
+   text, and stops it later with `Stop-Process -Id`.
+
+Typical consumer: a build–run loop where one device builds a native app and another
+device (where the user sits) runs it — push the build output, start the app without
+stealing the user's focus, read back pid + window handle, stop exactly that pid before
+the next push.
+
+Both are generic L3 primitives (no knowledge of any app, build tool or agent), sit next
+to `exec`, and must not change the agreed hardening order (§6.2, D19–D26). Not in scope:
+file *sync* (still a non-goal, §1) — `push` is a one-way, one-shot copy; `pull` is noted
+as a later sibling (§11.6).
+
+### 11.1 What this adds to the attack surface
+
+A peer with `exec = true` can already do both (it has a shell as the user), so for such a
+peer these add **no new power** — they add *structure*: typed requests the daemon can
+check, cap and audit, instead of an opaque shell line. The new risk is for peers that get
+`push`/`launch` **without** `exec`:
+
+| # | Surface (proposed) | Risk | Proposed mitigation |
+|---|---|---|---|
+| S15 | `push` writes files as the user | Path escape (`..`, absolute, drive/UNC, symlink/junction in the destination, Windows ADS `name:stream`, reserved names `CON`/`NUL`, trailing dots/spaces); overwriting startup locations (Startup folder, shell rc files, `~/.config/systemd/user`, `enishi.toml`/`trust.toml`/the installed binaries); disk exhaustion | Destination roots in the grant (D31), strict entry filter (D30), enishi's own config/data/install dirs always refused, size/count caps + free-space check before the ack (D30/D25) |
+| S16 | `launch` starts processes that outlive the session, in the user's desktop session | Persistence without `exec`; a detached process escapes the D20 "inside a peer's session" parent-pid check (§6.4) and could drive `enishi trust approve` so a consent dialog pops on the user's desktop; triggering UAC; focus stealing / UI spoofing on the user's desktop | Own grant with program rules (D34); launched processes are tracked and count as "remote session" for D20 even after detaching (D34); enishi's own binaries refused as launch targets; elevation never requested; no-activate by default (D33) |
+| S17 | `stop` kills processes | Killing arbitrary user processes (pid reuse, guessing) | `stop` only accepts processes this daemon launched for the same peer, identified by pid **and** creation time **and** image (D32) |
+
+**Composition rule (documented, not prevented):** `push` into root R + `launch` allowed
+for programs under R = arbitrary code execution as the user, i.e. the same trust as
+`exec = true`. A device that wants a peer *without* full trust must keep the launch rules
+and the push roots disjoint (D34 makes `enishi grant` warn when they overlap).
+
+### 11.2 Push
+
+**D27 — Where these capabilities live.**
+- (a) Built-in L3 primitives in `enishi-svc` (like `exec`), own CLI commands, own grants;
+  no app- or agent-specific logic. *Recommended:* they are "bytes to a path" and "a
+  process outside the session", as generic as `exec`, and only a built-in can give
+  typed checks, D20 tracking and audit.
+- (b) A published-service convention (a stdio service that unpacks tar / launches): no
+  core change, but every device re-invents it, the grant is just `services`, and a
+  service cannot leave its own job/cgroup any better than `exec`.
+- (c) Keep them in callers' helpers over `exec`: zero work, keeps the opacity and the
+  platform glue (PowerShell/WMI) in every consumer.
+
+**D28 — `push` CLI shape.**
+- (a) Dedicated command, cp-like sources, explicit destination:
+  `enishi [-d dev] push [opts] <src>… --to <dir on dev>`. Each source lands as
+  `<dir>/<basename>`; `src/.` copies a directory's contents (cp semantics). `--to` must
+  be absolute or `~`-relative on the device and is created if missing. Options:
+  `--no-clobber`, `--exclude <glob>`…, `--follow-symlinks`, `--json` (summary), `--dry-run`
+  (lists what would be written after the peer's checks). *Recommended:* fixed grammar,
+  device via `-d` (D1), no path parsing of `dev:path`.
+- (b) `exec --upload <local>=<remote>` flags: mixes a file transfer into a command's
+  semantics (exit code of what? cwd?), and every exec option becomes meaningless for it.
+- (c) scp-style `enishi cp <src> <dev>:<path>`: familiar, but puts the device name back
+  into the argument grammar that D1 removed (and breaks on `C:\…` paths).
+
+**D29 — `push` on the wire.**
+- (a) New session kind on `enishi/stream/1` (bulk traffic stays off ctl, D6):
+  `SessionKind::Push(PushRequest {dest, no_clobber, total_bytes, entries})` appended
+  (never resumable, like exec); the peer authorizes and checks space/limits **before**
+  the ack; then the caller streams a **tar (ustar/pax subset)** in `Stdin` frames and
+  the peer extracts it **in-process** (no `tar` executable, no shell), applying the
+  entry filter per entry; the peer ends with `Stdout` = a JSON summary (files, bytes,
+  replaced, renamed-aside, skipped) and `Exit {0}` or `Error {code, message}` naming the
+  first refused entry. IPC: `IpcRequest::Push` as a privileged session carrier (D19),
+  same `ExecFrame` relay as `Exec`. *Recommended:* reuses the whole stream machinery
+  (acks, back-pressure, caller-gone reset), one standard format, and the entry filter
+  is one function with unit tests.
+- (b) New per-file frames (`FileHeader`, chunks, `FileEnd {blake3}`): cleaner on the
+  wire, but a second framing to fuzz and keep compatible, for no gain over tar today.
+- (c) No protocol change: the CLI composes today's `exec --raw tar -x`: still needs
+  `tar.exe`, still opaque to grants, cannot do the running-exe replacement or the
+  entry filter on the peer.
+- Compression: none by default (LAN/tailnet links are not the bottleneck; gzip was a
+  large part of today's cost); a negotiated `--compress` (zstd) can be appended later.
+- Compatibility: a peer older than the release that adds `Push` fails to decode the
+  header and closes the stream; the CLI reports `peer <dev> runs <ver>; push needs ≥ <ver>`
+  (exit 2), using the version from the hello.
+
+**D30 — `push` overwrite, atomicity and limits.**
+- Replace semantics, options:
+  - (a) Per file: write to `<name>.enishi-tmp-<id>` in the target directory, flush, then
+    rename over the target (atomic per file on the same volume). If the target is a
+    **running executable or a loaded DLL on Windows** (rename-over fails with a sharing
+    violation), rename the old file aside to `<name>.old-<ms>` (allowed for a running
+    image, as `install` does, §7) and put the new one in place; asides are deleted on the
+    next push into that directory when no longer locked. Linux needs nothing special
+    (rename over a running binary is fine). *Recommended.*
+  - (b) Whole push into a staging directory, then swap directories: atomic for the whole
+    tree, but on Windows a directory rename fails while any file inside is open, which is
+    exactly the "app still running" case.
+  - (c) Refuse files in use: simplest, pushes the stop-before-push dance back to callers.
+- A push interrupted by a link loss or by the caller going away is not resumable: files
+  already renamed into place stay, the file in progress is removed (only its temp file
+  existed); re-running the same push is idempotent.
+- `--no-clobber`: existing targets are skipped and reported. No `--mirror`/delete of
+  extra files in the first version (destructive; would need its own decision).
+- Entry filter (peer side, per tar entry): relative paths only; no `..`, no root/drive/UNC
+  prefix, no `:` (ADS) on Windows, no reserved device names, no trailing dot/space; only
+  regular files and directories (symlinks, hardlinks, devices, fifos refused — sources'
+  symlinks are skipped with a note unless `--follow-symlinks`); the resolved parent of
+  every entry, after creating directories, must still be inside `--to` (catches
+  symlinks/junctions already in the destination); never inside enishi's own config,
+  data or install directories. Metadata: mtime kept; unix executable bit kept; no
+  owners/ACLs (files get the destination's inherited ACL / the user's umask).
+- Limits: `[device] push_max_bytes` (default 2 GiB) and `push_max_entries` (default
+  100 000) per push, checked against the header's declared totals before the ack and
+  enforced while streaming (a stream that exceeds its declared total is aborted); free
+  space on the destination volume ≥ declared total + 5 % before the ack. Concurrent pushes
+  per peer count against the D25 session cap.
+
+**D31 — `push` grant.**
+- (a) Own grant, exec does not imply it: `[grants.<peer>] push = true` (anywhere the user
+  can write, minus enishi's own dirs) or `push = { roots = ["~/apps", "D:/builds"] }`;
+  default deny; one `authorize_push(policy, request)` gate; CLI `enishi grant <peer>
+  --push [--push-root DIR]… | --no-push`. Roots are enforced from the first release (a
+  canonical-prefix check is simple, unlike command rules), so there is no "parses but
+  denied" phase. D20: a new or wider push grant (`true` over roots, or a root not covered
+  by an approved one) is pending until `enishi trust approve`. *Recommended:* same pattern
+  as D13/D16 (`mcp`, `update` are separate from `exec`), lets a device accept deployments
+  into one folder from a peer that has no shell.
+- (b) Implied by `exec = true` (no new grant): least friction for full-trust peers, but
+  then push can never be given without a shell, and D21 allowlists on exec would not
+  restrict it.
+- (c) Both: `exec = true` implies `push = true`, plus the narrow grant for others. Saves
+  one command for full-trust peers but makes "what can this peer do" non-local again
+  (`enishi grant <peer>` would have to show derived grants). Not recommended.
+- Audit (D26): one line per push on both ends: `{event: "push", dest, entries, bytes,
+  replaced, renamed_aside, refused?, duration_ms}` + the per-entry list on the receiving
+  side when ≤ 100 entries (else a count + the tar stream's blake3).
+
+### 11.3 Launch and stop
+
+**D32 — `launch`/`stop` CLI and wire.**
+- (a) Dedicated commands:
+  `enishi [-d dev] launch [--cwd D] [--env K=V]… [--show noactivate|normal|minimized|hidden]
+  [--wait-window DUR] [--tag NAME] [--json] -- <program> [args…]` → prints
+  `{id, pid, started_at, window, session, mechanism}` (`window`: the first visible
+  top-level window owned by `pid` within `--wait-window`, default 3 s, else `null`);
+  `enishi [-d dev] stop <pid | --tag NAME> [--tree] [--timeout DUR]` (graceful first:
+  `WM_CLOSE` to the process's top-level windows / `SIGTERM`, then terminate after the
+  timeout, default 5 s); `enishi [-d dev] launch --list`. On the wire these are
+  request/response on `enishi/ctl/1` like `Update` (`CtlRequest::{Launch, Stop,
+  Launched}`, appended variants), not stream sessions: there is no stdio to carry.
+  *Recommended.*
+- (b) `exec --detach`: reuses a command users know, but exec's contract (stdio, exit
+  code, `--timeout`, tree killed when the caller goes away, never resumable — §5.1) is
+  exactly what a detached launch must not have; every exec flag would need a
+  "not with --detach" rule, and a detached exec would be governed by the `exec` grant.
+- (c) A stream session that stays open while the app runs (app dies when the caller
+  disconnects, like a service): wrong lifetime for the use case (the app must survive the
+  caller, sleep, and daemon restarts).
+- `stop` identity: the daemon keeps a **launch registry** (`launched.json` in the config
+  dir, 0600, survives daemon restarts/updates): `{id, peer, tag, pid, creation_time,
+  image, argv, started_at}`. `stop` accepts only entries launched for the asking peer and
+  checks pid + creation time + image before acting (no pid-reuse kills); entries whose
+  process is gone are pruned. Arbitrary pids stay `exec`'s job. `--tag` makes a launch
+  idempotent for callers that lost the reply (link drop mid-call): `launch --tag T
+  --replace` stops the previous `T` first, `stop --tag T` needs no pid.
+- The launched process's stdio is the null device (GUI apps rarely have any; console
+  output is not captured or buffered by the daemon).
+
+**D33 — How a launch leaves the session, per platform.**
+
+The daemon already runs in the user's interactive session (Windows logon task with an
+interactive token, §7; Linux `systemd --user`), so the process is created in the right
+desktop; the problem is only **lifetime** (leaving the job/cgroup) and **focus**.
+
+- Windows — leaving the jobs. The installed daemon runs inside Task Scheduler's job,
+  which **forbids breakaway** (measured for the detached updater, §7/D17), and ending
+  the task (daemon restart, update) kills that job. Options, in order of preference as
+  a chain, chosen at runtime and reported in `mechanism`:
+  - (a) `CreateProcessW` with `CREATE_BREAKAWAY_FROM_JOB`, created suspended and resumed
+    only if `IsProcessInJob` says it left every job (the D17 code path). Works for a dev
+    daemon started by hand; fails under the installed task.
+  - (b) `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` = the user's
+    `explorer.exe` (same session, same user): the app is parented like one the user
+    started from the shell, inherits explorer's (absent) job and environment, pid comes
+    back directly. To verify on Windows 10/11 under the installed task before choosing it.
+  - (c) WMI `Win32_Process.Create` via COM from the daemon (no PowerShell process):
+    what callers do today and proven to land in the interactive session outside every
+    job; `Win32_ProcessStartup.ShowWindow` carries the show mode; returns the pid. The
+    parent becomes `WmiPrvSE.exe`.
+  - (d) One-shot scheduled task per launch (the D17 fallback): heavy (task create + run +
+    delete, hundreds of ms), no pid without polling. Last resort only.
+  - *Recommended:* chain (a) → (b) → (c); (d) not used for launch. Elevation: a program
+    whose manifest requires admin fails with `ERROR_ELEVATION_REQUIRED` and is reported
+    as such (exit 126) — enishi **never** uses `runas`/`ShellExecute` to trigger a UAC
+    prompt on behalf of a peer (a dialog a peer can raise on the user's desktop is the
+    D20 escalation pattern).
+- Windows — focus. `--show noactivate` (default) = `STARTF_USESHOWWINDOW` +
+  `SW_SHOWNOACTIVATE` (WMI: `ShowWindow = 4`); `minimized` = `SW_SHOWMINNOACTIVE`;
+  `normal` = `SW_SHOWNORMAL` plus `AllowSetForegroundWindow(pid)` so the app may take the
+  foreground. Best effort, documented as such: the show mode only applies to the app's
+  first `ShowWindow`, and an app that calls `SetForegroundWindow` itself is limited by
+  Windows' foreground lock (a process started by a background daemon normally only
+  flashes its taskbar button), not by enishi.
+- Window handle: `EnumWindows` + `GetWindowThreadProcessId` for visible, unowned
+  top-level windows of `pid`, polled every 50 ms up to `--wait-window`. Launcher-style
+  apps whose window belongs to a child process report `window: null` (documented).
+- Linux: (a) `systemd-run --user --collect --unit=enishi-launch-<id>
+  [--working-directory] [--setenv …] -- <argv>`, pid from `systemctl --user show -p
+  MainPID`; lives in its own transient unit, so it survives `systemctl --user restart` of
+  the daemon (whose cgroup is killed). GUI environment (`DISPLAY`, `WAYLAND_DISPLAY`,
+  `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`) taken from `systemctl --user
+  show-environment` when the daemon's own env lacks them; none available → refused with
+  "no graphical session" (exit 126). (b) Fallback `setsid -f` double fork: survives the
+  caller, but stays in the daemon's cgroup and dies with a daemon restart (reported in
+  `mechanism`). Focus/window id: X11 `_NET_WM_PID` lookup for `window`; Wayland has no
+  portable way → `null`; no-activate is up to the compositor (documented).
+  *Recommended:* (a) with (b) as fallback.
+- macOS (later, v0.3 with the platform): `open -g -n -a` (`-g` = do not activate) or a
+  `launchd` transient job; same registry and grant.
+
+**D34 — `launch` grant, consent and audit.**
+- Grant options:
+  - (a) Own grant `[grants.<peer>] launch`, an `ExecPolicy`-shaped policy (`true`, or
+    D21 rules on the resolved program path: `launch = { allow = ["D:/builds/*/*.exe"] }`),
+    exec does not imply it; one `authorize_launch`; `stop`/`--list` need the same grant
+    and only see this peer's launches; CLI `enishi grant <peer> --launch | --no-launch`.
+    Program resolution as for raw spawns (D12, never the cwd); `--env` goes through the
+    D21 env filter. *Recommended*, same reasoning as D31.
+  - (b) Implied by `exec = true`.
+  - (c) Implied by `exec`, plus the narrow grant for others (see D31 (c)).
+- Rules until D21 lands: like `exec`/`mcp`, `launch = { allow = […] }` parses but is
+  denied (fail closed); only `true`/`false` work. Hence the release placement in D35.
+- Consent (D20) must stay unreachable from a peer — `launch` is a one-call way to detach,
+  which is precisely the hole §6.4 documents for `exec`:
+  - the D20 "inside a remote peer's session" check (`ClientInfo.remote_session`) also
+    treats as remote any process that **is, or descends from, an entry of the launch
+    registry** (pid + creation time, so it survives the daemon restarting and the parent
+    being `explorer.exe`/`WmiPrvSE.exe`): an `enishi trust approve` started through
+    `launch` (directly or via `cmd /c …`) is refused as non-interactive and stays pending;
+  - enishi's own executables (the daemon's, `enishi`/`enishiw` next to it, the installed
+    CLI — the only ones D19 lets drive the IPC) are refused as launch targets, compared
+    by file identity, not by name;
+  - honest limit, unchanged from §6.4: a launched program can itself detach again
+    (schtasks, WMI) and escape the walk; for a peer without `exec` that requires a launch
+    rule that allows such a program, which is why `launch = true` is documented as
+    near-full trust and rules are the intended form for limited peers.
+- Grant composition warning: `enishi grant` prints a warning when a peer's push roots and
+  launch rules overlap (§11.1 composition rule); not refused — it is a legitimate setup
+  for a trusted build peer.
+- Audit (D26): `{event: "launch", argv, cwd, env: [names], pid, mechanism, show,
+  window?, error?}`, `{event: "stop", pid, image, graceful|killed|gone, error?}` on both
+  ends; refusals too.
+
+### 11.4 Release placement
+
+**D35 — Where push/launch go in the release order.** Agreed order: 0.1.3 (D19+D20, D24,
+update robustness) → 0.1.4 (D22+D23) → 0.1.5 (D21 + env filter) → 0.1.6 (D25+D26) → full
+red-team re-run → reputation track.
+- (a) 0.1.7, right after 0.1.6 and **before** the full red-team re-run, which then also
+  covers S15–S17 (new rows in §6.3: path escape, junction in destination, oversized push,
+  running-exe replace, launch of enishi itself, consent via a launched process, stop of a
+  foreign/reused pid). Every dependency exists by then: D21 rules (launch allowlist) and
+  env filter, D25 caps (push size/sessions), D26 audit chain. No hardening step moves;
+  the re-run moves by one release. *Recommended.*
+- (b) After the red-team re-run (0.2 track): zero effect on the hardening timeline, but
+  needs a second, scoped red-team pass for S15–S17 and keeps callers on the `exec`
+  helpers longer.
+- (c) Earlier (e.g. with 0.1.4 or 0.1.5): faster for callers, but ships new surfaces into
+  a release that is supposed to *reduce* surface, and launch would ship with `true`/
+  `false` only (no rules) — conflicts with "harden first". Not recommended.
+- Until then callers keep using `exec` (tar pipe + WMI); nothing in this proposal is
+  needed for the hardening releases. Design-only prerequisites that cost nothing now:
+  `SessionKind`/`CtlRequest` variants are appended (indexes after `Resume` / `UpdateStatus`),
+  `Grant` gains `push`/`launch` keys (an older enishi refuses a config that sets them, as
+  with `update` in 0.1.1 — only relevant for a rollback across that release, whose old
+  config has no such keys), and `trust.rs` needs the wider-than comparisons for both.
+
+### 11.5 A caller after adoption
+
+The build–run loop helper shrinks to argument building and JSON parsing; no PowerShell,
+WMI, tar or text scraping:
+
+```
+# once, on the device that runs the apps (one consent prompt):
+enishi grant builder --push-root D:/builds --launch      # or launch rules under D:/builds
+
+# every iteration, on the build device:
+enishi -d pc stop --tag app --timeout 3s                  # graceful close, exact process
+enishi -d pc push out/app/. --to D:/builds/app --json     # running exe renamed aside if still locked
+enishi -d pc launch --tag app --show noactivate --cwd D:/builds/app --json \
+    -- D:/builds/app/App.exe --dev
+# → {"id":"…","pid":4242,"started_at":"…","window":"0x000A0B2C","session":1,"mechanism":"parent:explorer"}
+```
+
+Exit codes follow §3.3 (`255` offline, `254` not granted, `126` cannot execute / no
+graphical session / elevation required, `2` peer too old).
+
+### 11.6 Not proposed now
+
+`pull` (the reverse copy — it reads files, i.e. exfiltration, so it would get its own
+grant and roots), `--mirror`/delete, rsync-style delta transfers, resumable pushes,
+capturing a launched app's output, launching in another user's session or before logon
+(needs the v0.3 pre-logon service), and window automation (a service on top, not core).
