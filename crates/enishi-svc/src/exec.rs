@@ -361,14 +361,54 @@ pub struct Running {
     t0: Instant,
     spawn: Duration,
     pub plan: Plan,
+    /// Set when the default shell could not be started and [`fallback_shell`] ran the
+    /// command instead: the default shell's spawn error.
+    pub fallback: Option<String>,
+}
+
+/// The platform's built-in shell to use when the default `shell` cannot be started:
+/// `pwsh` → Windows PowerShell 5.1 (part of Windows), a `$SHELL` path → `/bin/sh`.
+pub fn fallback_shell(shell: &Shell) -> Option<Shell> {
+    match shell {
+        Shell::Pwsh => Some(Shell::Powershell),
+        Shell::Posix(path) if path != "/bin/sh" => Some(Shell::Posix("/bin/sh".into())),
+        _ => None,
+    }
 }
 
 /// Start the process described by `req` (stdin/stdout/stderr piped, killed on drop; on
 /// Windows without a console window and inside a job object; on unix in its own process
 /// group, so the whole tree can be killed).
 pub fn spawn(req: &ExecRequest) -> Result<Running, ExecError> {
+    spawn_with(req, local_default_shell)
+}
+
+/// [`spawn`] with the default shell supplied by the caller. When the request relies on the
+/// default shell and it is not found, retry once with [`fallback_shell`] (D2): a `pwsh`
+/// App Execution Alias can outlive a broken Store install of PowerShell 7, and an explicit
+/// `--shell` or `--raw` is never replaced.
+fn spawn_with(req: &ExecRequest, default: impl Fn() -> Shell) -> Result<Running, ExecError> {
     let t0 = Instant::now();
-    let plan = plan(req, local_default_shell)?;
+    let err = match start(req, plan(req, &default)?, t0) {
+        Err(e) if e.code == exit::COMMAND_NOT_FOUND && !req.raw && req.shell.is_none() => e,
+        other => return other,
+    };
+    let Some(shell) = fallback_shell(&default()) else {
+        return Err(err);
+    };
+    match start(req, plan(req, || shell)?, t0) {
+        Ok(mut running) => {
+            running.fallback = Some(err.message);
+            Ok(running)
+        }
+        Err(e) => Err(ExecError::new(
+            e.code,
+            format!("{}; fallback {}", err.message, e.message),
+        )),
+    }
+}
+
+fn start(req: &ExecRequest, plan: Plan, t0: Instant) -> Result<Running, ExecError> {
     let program = if req.raw {
         raw_program(&plan.program, &req.env)
     } else {
@@ -421,6 +461,7 @@ pub fn spawn(req: &ExecRequest) -> Result<Running, ExecError> {
         spawn: t0.elapsed(),
         t0,
         plan,
+        fallback: None,
     })
 }
 
@@ -810,10 +851,17 @@ mod tests {
 
     /// Run `req` locally, feeding `input`; returns (stdout, stderr, end).
     async fn run_local(r: ExecRequest, input: &[u8]) -> (Vec<u8>, Vec<u8>, Outcome) {
-        let running = spawn(&r).unwrap();
+        drive(spawn(&r).unwrap(), r.timeout_secs, input).await
+    }
+
+    async fn drive(
+        running: Running,
+        timeout_secs: Option<u64>,
+        input: &[u8],
+    ) -> (Vec<u8>, Vec<u8>, Outcome) {
         let (in_tx, in_rx) = mpsc::channel(4);
         let (out_tx, mut out_rx) = mpsc::channel(4);
-        let timeout = r.timeout_secs.map(Duration::from_secs);
+        let timeout = timeout_secs.map(Duration::from_secs);
         let task = tokio::spawn(running.run(in_rx, out_tx, timeout));
         if !input.is_empty() {
             in_tx.send(input.to_vec()).await.unwrap();
@@ -1042,6 +1090,48 @@ mod tests {
         let mut r = req(&["echo"]);
         r.cwd = Some("/no/such/dir/xyz".into());
         assert_eq!(spawn(&r).err().unwrap().code, exit::CANNOT_EXECUTE);
+    }
+
+    #[test]
+    fn fallback_shells() {
+        assert_eq!(fallback_shell(&Shell::Pwsh), Some(Shell::Powershell));
+        assert_eq!(
+            fallback_shell(&Shell::Posix("/usr/bin/zsh".into())),
+            Some(Shell::Posix("/bin/sh".into()))
+        );
+        for last in [
+            Shell::Powershell,
+            Shell::Cmd,
+            Shell::Bash,
+            Shell::Sh,
+            Shell::Posix("/bin/sh".into()),
+        ] {
+            assert_eq!(fallback_shell(&last), None, "{last:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_default_shell_falls_back() {
+        let missing = || Shell::Posix("/no/such/enishi-shell-xyz".into());
+        let running = spawn_with(&req(&["echo", "fallback-ok"]), missing).unwrap();
+        assert_eq!(running.plan.program, "/bin/sh");
+        let why = running.fallback.clone().unwrap();
+        assert!(why.contains("/no/such/enishi-shell-xyz"), "{why}");
+        let (o, _, out) = drive(running, None, b"").await;
+        assert_eq!(String::from_utf8_lossy(&o).trim(), "fallback-ok");
+        assert_eq!(out.end, End::Exited(0));
+
+        // A working default shell is used as is.
+        let running = spawn_with(&req(&["true"]), || Shell::Posix("/bin/sh".into())).unwrap();
+        assert!(running.fallback.is_none());
+
+        // `--raw` is never replaced (nor an explicit `--shell`: same guard).
+        let mut r = req(&["/no/such/enishi-shell-xyz"]);
+        r.raw = true;
+        let e = spawn_with(&r, missing).err().unwrap();
+        assert_eq!(e.code, exit::COMMAND_NOT_FOUND);
+        assert!(!e.message.contains("fallback"), "{}", e.message);
     }
 
     #[tokio::test]

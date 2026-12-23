@@ -740,6 +740,13 @@ async fn serve_session(sh: Arc<Shared>, peer: Arc<Peer>, mut send: SendStream, r
             return;
         }
     };
+    if let Some(why) = &running.fallback {
+        warn!(
+            peer = %peer.name,
+            "{word} `{what}`: default shell unavailable ({why}); ran with {}",
+            running.plan.program
+        );
+    }
     // Resumable (design D18): services and transparent MCP, when the caller asks and the
     // TTL is not zero.
     let ttl = match (&service, mcp, want_resume) {

@@ -120,6 +120,13 @@ As implemented (v0.1 step 3):
   page per parsed line. Cost ≈30 ms per call (two extra short processes). Legacy tools that ignore the console code page (e.g. `findstr`
   matching non-ASCII) are unaffected. unix → `$SHELL` (else
   `/bin/sh`) `-c <line>`. `--raw` spawns argv directly (`--raw` and `--shell` conflict).
+- If the *default* shell is not found at spawn, the command runs once more with the
+  platform's built-in shell — `pwsh` → Windows PowerShell 5.1, a `$SHELL` path →
+  `/bin/sh` — and the device logs a warning with the original error. Reason: `pwsh` is
+  "on PATH" through its Store App Execution Alias even when the package lost `pwsh.exe`
+  (seen after a broken 7.6.9 → 7.7.1 Store update), and every default `exec` then failed
+  with 127 while Windows PowerShell was right there. `--raw` and an explicit `--shell` are
+  never replaced: the caller asked for that program.
 - `--cwd` must exist on the device (a leading `~` is the device user's home); `--env`
   adds to the daemon's environment. Windows children get `CREATE_NO_WINDOW`.
 - Process tree: unix → own process group, killed with `SIGKILL` to the group; Windows →
@@ -856,7 +863,8 @@ stderr). `enishi logs [-n N] [-f]` prints/follows it across rotations.
   `--check` only reports. Uninstall removes the rules with the same single prompt (skipped
   when there are none; declined or `--no-firewall` → prints the elevated `netsh` line).
   `install --firewall` is accepted as a hidden no-op for compatibility.
-- Default `exec` shell: PowerShell (pwsh if present, else Windows PowerShell 5.1).
+- Default `exec` shell: PowerShell (pwsh if present, else Windows PowerShell 5.1; a pwsh
+  that fails to start falls back to 5.1).
 - Interactive `shell` uses ConPTY.
 
 **Linux**
@@ -1046,7 +1054,7 @@ and minisign signatures (§6.5, §7).
 | | Decision |
 |---|---|
 | **D1** | Device selection with `-d <name>` / `--device <name>`; default peer from config. No `@name`, no dynamic flags. |
-| **D2** | `exec` runs through the platform shell by default (PowerShell on Windows, `$SHELL`/`sh` on Linux); `--raw` spawns the process directly. |
+| **D2** | `exec` runs through the platform shell by default (PowerShell on Windows, `$SHELL`/`sh` on Linux); `--raw` spawns the process directly. A default shell that is not found falls back to the built-in one (Windows PowerShell 5.1 / `/bin/sh`); an explicit `--shell` never does. |
 | **D3** | Wire frames: length-prefixed postcard. |
 | **D4** | Config: TOML, `enishi.toml` per device. |
 | **D5** | `exec` grant is allow/deny per peer in v0.1, modelled as `ExecPolicy` so allowlists drop in later. `Rules {allow, deny}` parses but is denied until enforced (fail closed). |
