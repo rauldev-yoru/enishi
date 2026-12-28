@@ -2,7 +2,8 @@
 //!
 //! For every configured peer the daemon dials and keeps one warm `enishi/ctl/1`
 //! connection: a hello on connect, a heartbeat every [`HEARTBEAT`], offline after one
-//! missed heartbeat, then reconnect with a short capped backoff. Incoming connections are
+//! missed heartbeat unless the peer is still talking to us (design D37), then reconnect
+//! with a short capped backoff. Incoming connections are
 //! accepted only from configured peers (rejected during the handshake). A hello received
 //! from a peer skips our backoff, and a daemon that detects a wall-clock jump (resume
 //! from sleep) reconnects at once with `resume = true` so the peer does the same.
@@ -57,6 +58,12 @@ pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
 pub const BACKOFF_MIN: Duration = Duration::from_millis(250);
 pub const BACKOFF_MAX: Duration = Duration::from_millis(1500);
+/// A peer counts as alive (talking to us) if its last ctl request arrived within this
+/// window (design D36/D37).
+pub const ALIVE_WINDOW: Duration = Duration::from_secs(3);
+/// Consecutive missed heartbeats tolerated while the peer keeps talking (design D37);
+/// the next one marks it offline anyway.
+pub const MAX_TOLERATED_MISSES: u32 = 3;
 /// Wall-clock gap on a 1 s tick that counts as a resume from sleep.
 pub const RESUME_JUMP: Duration = Duration::from_secs(5);
 /// Bound for a single ctl request/response on an incoming connection.
@@ -81,6 +88,9 @@ pub(crate) struct PeerState {
     pub(crate) presence: Presence,
     since: Instant,
     pub(crate) last_seen: Option<Instant>,
+    /// Last ctl request the peer sent us on its own connection (design D36/D37). Unlike
+    /// `last_seen` it is not refreshed by our own heartbeats.
+    last_request: Option<Instant>,
     rtt: Option<Duration>,
     last_error: Option<String>,
     /// `instance` from the hello on our current outgoing connection.
@@ -126,6 +136,7 @@ impl Peer {
                 presence: Presence::Offline,
                 since: Instant::now(),
                 last_seen: None,
+                last_request: None,
                 rtt: None,
                 last_error: None,
                 remote_instance: None,
@@ -158,12 +169,23 @@ impl Peer {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn seen(&self, rtt: Option<Duration>) {
+    /// Our heartbeat got its pong.
+    fn seen(&self, rtt: Duration) {
         let mut s = self.state();
         s.last_seen = Some(Instant::now());
-        if rtt.is_some() {
-            s.rtt = rtt;
-        }
+        s.rtt = Some(rtt);
+    }
+
+    /// A ctl request from the peer arrived on its connection to us.
+    fn heard(&self) {
+        let now = Instant::now();
+        let mut s = self.state();
+        s.last_seen = Some(now);
+        s.last_request = Some(now);
+    }
+
+    fn last_request(&self) -> Option<Instant> {
+        self.state().last_request
     }
 
     fn request_reconnect(&self, force: bool) {
@@ -1419,9 +1441,19 @@ async fn supervise(ep: Endpoint, sh: Arc<Shared>, peer: Arc<Peer>) {
     }
 }
 
+/// Design D37: may a missed heartbeat (the `misses`-th in a row, this one included) be
+/// tolerated? Only while the peer itself is talking: one of its ctl requests arrived
+/// after our missed ping went out (`ping_sent`), which also keeps it inside
+/// [`ALIVE_WINDOW`]. A sleeping or frozen peer sends nothing, so it goes offline after
+/// the first miss as before; a talking one after [`MAX_TOLERATED_MISSES`] + 1.
+fn tolerate_miss(misses: u32, ping_sent: Instant, last_request: Option<Instant>) -> bool {
+    misses <= MAX_TOLERATED_MISSES && last_request.is_some_and(|t| t >= ping_sent)
+}
+
 /// Returns why the connection is considered lost.
 async fn heartbeat(conn: &Connection, stream: &Connection, peer: &Peer) -> String {
     let mut seq: u64 = 0;
+    let mut misses: u32 = 0;
     loop {
         tokio::select! {
             e = conn.closed() => return format!("connection closed: {e}"),
@@ -1442,10 +1474,32 @@ async fn heartbeat(conn: &Connection, stream: &Connection, peer: &Peer) -> Strin
         )
         .await
         {
-            Ok(Ok(CtlResponse::Pong { seq: s })) if s == seq => peer.seen(Some(t.elapsed())),
+            Ok(Ok(CtlResponse::Pong { seq: s })) if s == seq => {
+                if misses > 0 {
+                    info!(peer = %peer.name, "heartbeat back after {misses} tolerated miss(es)");
+                    misses = 0;
+                }
+                peer.seen(t.elapsed());
+            }
             Ok(Ok(other)) => return format!("unexpected heartbeat reply {other:?}"),
             Ok(Err(e)) => return format!("heartbeat failed: {e:#}"),
-            Err(_) => return format!("heartbeat timeout ({} ms)", HEARTBEAT_TIMEOUT.as_millis()),
+            Err(_) => {
+                misses += 1;
+                let ms = HEARTBEAT_TIMEOUT.as_millis();
+                if !tolerate_miss(misses, t, peer.last_request()) {
+                    return if misses > 1 {
+                        format!("heartbeat timeout ({ms} ms, {misses} in a row)")
+                    } else {
+                        format!("heartbeat timeout ({ms} ms)")
+                    };
+                }
+                let note = format!(
+                    "heartbeat timeout ({ms} ms) tolerated {misses}/{MAX_TOLERATED_MISSES}: \
+                     the peer is still talking"
+                );
+                info!(peer = %peer.name, "{note}");
+                peer.state().last_error = Some(note);
+            }
         }
     }
 }
@@ -1504,7 +1558,7 @@ async fn serve_ctl(conn: Connection, sh: Arc<Shared>, peer: Arc<Peer>) {
         tokio::spawn(async move {
             let exchange = async {
                 let req: CtlRequest = wire::read_frame(&mut recv).await?;
-                peer.seen(None);
+                peer.heard();
                 let resp = match req {
                     CtlRequest::Hello(h) => {
                         debug!(peer = %peer.name, remote_device = %h.device, "hello received");
@@ -1584,6 +1638,24 @@ fn dialog(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missed_heartbeat_tolerated_only_while_the_peer_talks() {
+        let sent = Instant::now();
+        let after = Some(sent + Duration::from_millis(400));
+        let before = Some(sent - Duration::from_millis(100));
+        // Silent peer (asleep / frozen): offline at the first miss, as before D37.
+        assert!(!tolerate_miss(1, sent, None));
+        assert!(
+            !tolerate_miss(1, sent, before),
+            "a request from before the ping"
+        );
+        // Talking peer: up to MAX_TOLERATED_MISSES, then offline anyway.
+        for n in 1..=MAX_TOLERATED_MISSES {
+            assert!(tolerate_miss(n, sent, after), "miss {n}");
+        }
+        assert!(!tolerate_miss(MAX_TOLERATED_MISSES + 1, sent, after));
+    }
 
     #[test]
     fn rate_limit_once_per_interval_per_key() {
