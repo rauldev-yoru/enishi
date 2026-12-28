@@ -12,7 +12,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-iroh = "1.4.1"
+iroh = "1.7.0"
 postcard = { version = "1.1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
