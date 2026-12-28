@@ -36,8 +36,24 @@ All notable changes to enishi are documented here. The format follows
   remote peer's session no longer says "Confirm in the enishi dialog on this desktop…": the
   CLI checks its own ancestry against the daemon's pid (from the IPC connection) and says
   that approval needs a person at the device.
+- **Split brain after a heartbeat timeout (#1).** A daemon whose own link dropped could
+  fail every redial (`no answer in 3000 ms`) for as long as the peer stayed up, while
+  the peer kept its link online — fixed only by a restart. Cause: iroh#4639/#4600 (a new
+  connection is pinned to the remote's selected path while any connection with it is
+  open). Now 3 failed dials in a row while the peer is still talking trigger a
+  **relink**: every connection with that peer, its incoming ones included, is closed
+  with code 5 `relink` and both sides redial (at most once per peer per 30 s, backing off
+  to 10 min while relinks do not bring the link back). Resumable sessions detach and
+  resume across it (D36).
+- **Missed heartbeats while the peer is talking (D37).** A heartbeat timeout no longer
+  marks the peer offline when its own requests keep arriving (e.g. a bulk upload delays
+  our pong); up to 3 misses in a row are tolerated and logged. A silent (sleeping)
+  peer still goes offline at the first miss.
 
 ### Changed
+
+- iroh 1.4.1 → 1.7.0 (noq 1.7.0) for the relay back-pressure fixes; post-quantum key
+  exchange is on by default and still connects to 0.1.3-rc.2 peers (D38).
 
 - **The updater is the staged release asset itself** (`enishi-x86_64-unknown-linux-gnu`,
   Windows `enishiw-x86_64-pc-windows-msvc.exe` — the published, signed hash), not a renamed

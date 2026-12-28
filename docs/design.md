@@ -392,8 +392,8 @@ out+err bytes) and append an audit line.
 Framing: length-prefixed **postcard** frames (D3); the PoC used raw bytes + newline
 header.
 
-Presence (validated in PoC): heartbeat ~1.5 s, offline after a missed heartbeat, short
-capped backoff, and a **hello on resume** sent by the device that slept (detected via wall
+Presence (validated in PoC): heartbeat ~1.5 s, offline after a missed heartbeat (since
+0.1.3-rc.3 only when the peer is silent too, D37 §5.2), short capped backoff, and a **hello on resume** sent by the device that slept (detected via wall
 clock jump) so reconnect takes seconds instead of a backoff cycle.
 
 `enishi/ctl/1` as implemented (v0.1 step 2): each daemon dials every configured peer and
@@ -403,11 +403,13 @@ request frame + one response frame on a fresh bi-stream: `Hello {device, version
 instance, resume}` first, then `Ping {seq}` / `Pong {seq}` every 1.5 s (1.5 s timeout;
 rtt = ping round trip). Unknown ids are rejected right after the TLS handshake. A
 connection close from the peer marks it offline at once; a silent peer after one missed
-heartbeat. A stopping daemon closes every peer connection (both directions) with code 4
+heartbeat (a peer whose own ctl requests keep arriving after up to 3 tolerated misses,
+D37). A stopping daemon closes every peer connection (both directions) with code 4
 `shutdown` first — the peer logs `closed by peer: shutdown (code 4)` within a ms — then
 gives the endpoint at most 500 ms to drain instead of the full QUIC draining period
 (3 PTO; with a peer offline the pending dials alone kept the old 2 s close timeout).
-Retry backoff 250 ms doubling to 1.5 s. Receiving a hello: offline → skip the backoff;
+Retry backoff 250 ms doubling to 1.5 s; 3 failed dials in a row while the peer is
+talking trigger a relink (close code 5, D36, §5.2). Receiving a hello: offline → skip the backoff;
 online but a different `instance` (peer restarted) → drop and redial; online with
 `resume = true` → probe with an immediate heartbeat. A daemon that sees its wall clock
 jump > 5 s on a 1 s tick drops its links and redials at once with `resume = true`.
@@ -520,10 +522,78 @@ relay send when that queue was full).
   included, with close code 5 `relink`, then redials at once. This drops iroh's
   `selected_path` on both sides, and the peer sees `closed by peer: relink (code 5)` and
   redials as usual. Sessions on the closed connections detach and resume (D18). At most
-  one relink per peer per 30 s, logged at INFO.
+  one relink per peer per 30 s, logged at INFO. A relink that does not bring the link back
+  (no successful dial before the next one) doubles that interval, up to 10 min, so a peer
+  we can hear but not reach (one-way reachability) is not cut every 30 s; a successful
+  dial resets it.
 - **iroh 1.7.0 (D38)**, for the relay back-pressure fixes (1.4.2, 1.6.0). 1.7 enables
   post-quantum key exchange by default, so a mixed pair (0.1.3-rc.2 ↔ rc.3) must keep
   connecting: rollout updates the PC first.
+
+As implemented (0.1.3-rc.3):
+
+- **Alive.** The daemon tracks the time of the peer's last ctl request on the peer's
+  own connection (`Ping`, `Hello`, `Services`, …), apart from `last_seen`, which our
+  own pongs also refresh.
+- **D37, narrower window (deviation).** A missed heartbeat is tolerated only if a ctl
+  request from the peer arrived *after the missed ping went out* (so within its 1.5 s
+  timeout, inside the 3 s alive window), not merely within the last 3 s. With a plain
+  3 s window a peer that froze right after its last ping is still "alive" at our first
+  miss, so sleep detection would slip by one heartbeat cycle (~3 s, up to ~6 s instead
+  of ~1.5–3 s). The 4th miss in a row goes offline anyway. Each tolerated miss is
+  logged at INFO (`heartbeat timeout (1500 ms) tolerated n/3: the peer is still
+  talking`) and shown as the peer's `last error` in `status`; a pong after it logs
+  `heartbeat back after n tolerated miss(es)`.
+- **D36 details.** Only failures while the peer is alive count; a failure while it is
+  silent resets the streak (a sleeping peer is not a pinned path, and a fresh wake must
+  not relink at once). The relink marks the peer in the detach registry, closes our
+  ctl/stream (if any) and every incoming connection whose `remote_id` is the peer with
+  code 5 `relink`, waits 100 ms so the endpoint drops them (and the selected path with
+  the last one), then redials without backoff. A local close of the peer's connections
+  within 2 s of that mark counts as a link loss for the sessions it was serving, so
+  they detach and resume (D18); a local close otherwise (shutdown, peer removed) still
+  kills them. On the peer, code 5 is not a "caller gone" code, so its sessions detach
+  too — also on 0.1.2/rc.2 peers, which treat any code but 3/4 that way.
+- **No path reset in iroh 1.7.0.** `Endpoint::remote_info` (1.5.0) is a read-only
+  snapshot of the remote's addresses; nothing clears `selected_path` short of closing
+  the last connection, so closing the connections stays the mechanism.
+
+Reproduction (rootless netns, `unshare -rn`, two daemons on 7811/7812, A configured
+with B at `10.9.0.2:7812` and `10.9.0.3:7812`): once both pairs are up, read A's
+selected path to B from iroh's `iroh::_events::path::selected` debug event (remote R),
+make the kernel pick another source address for R
+(`ip route replace local R dev lo table local src 10.9.0.9`) and drop UDP from
+10.9.0.9 to port 7812 with nft. Established paths keep working (they send with an
+explicit local IP); a new `connect()` sends its Initial only to R without a local IP,
+from 10.9.0.9, and is dropped. Then A's own pair is dropped while B's stays up: A's wall
+clock jumps 10 s through an `LD_PRELOAD` shim over `clock_gettime(CLOCK_REALTIME)`, so
+A takes the resume path (drops its pair, redials). Measured:
+
+| build | result after A's pair dropped |
+|---|---|
+| rc.2 (iroh 1.4.1) | A `offline … last seen 0.6s ago` for the whole 46 s run, 11 × `no answer in 3000 ms`, while B stayed online and B→A `exec` worked — the #1 signature |
+| iroh 1.7.0 without D36 | same: 46 s pinned, 11 failures |
+| rc.3 | relink 10.7 s after the drop (3 × 3 s dial timeouts + backoff), B saw `closed by peer: relink (code 5)` and both were online 0.1 s later; 4/4 runs (one with an rc.2 B) |
+
+A stdio service session B→A (`detach_ttl = 60s`) kept the same process across the
+relink: detached for 0.2–0.3 s, resumed, no input lost or repeated, with an rc.3 or an
+rc.2 peer.
+
+Bulk transfer (200 MB pushed A→B through `exec --raw -- sha256sum` stdin, netns, A→B
+direction delayed by 2.5 s for 3 s by netem 1.5 s into the push): rc.2 went offline on
+both sides at the first miss and the push failed (`link lost`, 9/9 runs); rc.3 tolerated
+2 misses on the sending side and the push completed with the right digest in ~9.8 s in
+8 of 10 runs (2 went offline at the first miss). The receiving side still went
+offline in every run: the stall delays both the peer's pongs and our pings to it, so
+to it we are silent too, and once it drops its pair it stops pinging — which is also
+why rc.3 sometimes goes offline at the first miss. Under a sustained queue above 1.5 s
+(6 Mbit/s netem) rc.3 goes offline at the 4th miss (~13 s) instead of the 1st (~4 s).
+Sleep (`kill -STOP` 8 s, 6 rounds): offline detected after 1.7–2.8 s with rc.3 (rc.2:
+1.9–2.5 s), back online 3–60 ms after `CONT` with a resume hello; no tolerated misses.
+
+Limits: relink only helps the side that runs rc.3 — a pinned rc.2 side stays pinned;
+the peer of a relink loses its warm connections for ~0.1 s (non-resumable `exec`
+sessions on them end with `255`).
 
 ## 6. Security
 
@@ -1120,8 +1190,8 @@ and minisign signatures (§6.5, §7).
 | **D33** | Leaving the session: Windows tries job breakaway → `explorer.exe` as parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`, to be measured under the logon task before implementation) → in-process WMI create, never a scheduled task; default show mode no-activate (best effort), never triggers UAC (reports elevation-required). Linux: `systemd-run --user` transient unit with the GUI environment, fallback `setsid -f` (§11.3). |
 | **D34** | Own `launch` grant shaped like `ExecPolicy` (D21 program rules + env filter), also required for `stop`/`--list`; the D20 remote-session check treats registry processes and their descendants as remote; enishi's own binaries are refused as launch targets; `grant` warns when push roots overlap launch rules; launch/stop audited (§11.3). |
 | **D35** | Ships in 0.1.7: after 0.1.6, before the full red-team re-run, which then also covers S15–S17. Callers keep their `exec`-based helpers until then (§11.4). |
-| **D36** | Relink: when our dial to a peer fails 3 times in a row while the peer is alive (inbound ctl request within 3 s), close every connection with it, incoming included, with code 5 `relink` and redial at once; at most once per peer per 30 s. Works around iroh#4639/#4600 (new connections pinned to the remote's selected path while any connection is open) without a daemon restart (§5.2). 0.1.3-rc.3. |
-| **D37** | Heartbeat liveness: a missed heartbeat marks a peer offline only when the peer is silent too; while its own ctl requests keep arriving, up to 3 consecutive misses are tolerated. Sleep detection is unchanged (§5.2). 0.1.3-rc.3. |
+| **D36** | Relink: when our dial to a peer fails 3 times in a row while the peer is alive (inbound ctl request within 3 s), close every connection with it, incoming included, with code 5 `relink` and redial at once; at most once per peer per 30 s, doubling up to 10 min while relinks do not bring the link back (reset by a successful dial). Works around iroh#4639/#4600 (new connections pinned to the remote's selected path while any connection is open) without a daemon restart (§5.2). 0.1.3-rc.3. |
+| **D37** | Heartbeat liveness: a missed heartbeat marks a peer offline only when the peer is silent too; while its own ctl requests keep arriving, up to 3 consecutive misses are tolerated. Sleep detection is unchanged (§5.2). 0.1.3-rc.3. As implemented, "talking" means a request arrived after the missed ping went out (§5.2). |
 | **D38** | iroh 1.4.1 → 1.7.0 (noq 1.7.0) for the relay back-pressure fixes; a mixed rc.2 ↔ rc.3 pair must connect, since the PC is updated first (§5.2). 0.1.3-rc.3. |
 
 ## 11. `push` and `launch` (decided D27–D35 — implementation scheduled for 0.1.7)
