@@ -77,6 +77,20 @@ const CLOSE_RESET: u32 = 2;
 const CLOSE_REMOVED: u32 = 3;
 /// This daemon is stopping.
 const CLOSE_SHUTDOWN: u32 = 4;
+/// Every connection with the peer is closed so that both sides redial from scratch
+/// (design D36).
+const CLOSE_RELINK: u32 = 5;
+/// Our dials failing this many times in a row while the peer is alive trigger a relink
+/// (design D36).
+pub const RELINK_AFTER: u32 = 3;
+/// At most one relink per peer per this interval; it doubles after every relink that
+/// did not bring the link back (a peer we can only hear, never reach), up to
+/// [`RELINK_EVERY_MAX`], and resets on the next successful dial.
+pub const RELINK_EVERY: Duration = Duration::from_secs(30);
+pub const RELINK_EVERY_MAX: Duration = Duration::from_secs(600);
+/// Pause between closing the connections and redialing, so the endpoint has dropped
+/// them (and the remote's selected path with the last one) before the new handshake.
+const RELINK_SETTLE: Duration = Duration::from_millis(100);
 /// On shutdown, how long to let the endpoint drain after every connection was closed.
 /// The CONNECTION_CLOSE frames go out right away, so peers see us offline at once;
 /// waiting the full QUIC draining period (3 PTO of the slowest path, seconds over a
@@ -317,6 +331,28 @@ impl Shared {
         for c in self.lock_incoming().values() {
             c.close(code.into(), reason);
         }
+    }
+
+    /// Close every connection with `peer` — ours and the ones it opened to us — so that
+    /// iroh forgets its path state for the peer (design D36). Returns how many.
+    fn close_peer(&self, peer: &Peer, code: u32, reason: &[u8]) -> usize {
+        let mut n = 0;
+        {
+            let s = peer.state();
+            for c in [&s.ctl, &s.stream].into_iter().flatten() {
+                c.close(code.into(), reason);
+                n += 1;
+            }
+        }
+        for c in self
+            .lock_incoming()
+            .values()
+            .filter(|c| c.remote_id() == peer.id)
+        {
+            c.close(code.into(), reason);
+            n += 1;
+        }
+        n
     }
 
     fn lock_incoming(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Connection>> {
@@ -1357,9 +1393,36 @@ async fn dial(
     Ok((conn, stream, hello))
 }
 
+/// Design D36: count a failed dial; only failures while the peer is alive (one of its
+/// ctl requests within [`ALIVE_WINDOW`]) count, any other resets the streak.
+fn count_failure(fails: u32, since_request: Option<Duration>) -> u32 {
+    if since_request.is_some_and(|d| d <= ALIVE_WINDOW) {
+        fails + 1
+    } else {
+        0
+    }
+}
+
+/// Design D36: relink after [`RELINK_AFTER`] failures in a row while the peer is alive,
+/// at most once per `every` (see [`next_relink_every`]).
+fn should_relink(fails: u32, since_last_relink: Option<Duration>, every: Duration) -> bool {
+    fails >= RELINK_AFTER && since_last_relink.is_none_or(|d| d >= every)
+}
+
+/// Interval before the next relink once one was done without a successful dial since.
+fn next_relink_every(every: Duration) -> Duration {
+    (every * 2).min(RELINK_EVERY_MAX)
+}
+
 async fn supervise(ep: Endpoint, sh: Arc<Shared>, peer: Arc<Peer>) {
     let mut backoff = BACKOFF_MIN;
     let mut last_err = String::new();
+    // Dials failed in a row while the peer was talking to us, and our last relink.
+    let mut fails: u32 = 0;
+    let mut last_relink: Option<Instant> = None;
+    let mut relink_every = RELINK_EVERY;
+    // A relink happened and no dial has succeeded since.
+    let mut relink_pending = false;
     loop {
         if peer.is_retired() {
             debug!(peer = %peer.name, "supervisor exits (peer retired)");
@@ -1374,6 +1437,9 @@ async fn supervise(ep: Endpoint, sh: Arc<Shared>, peer: Arc<Peer>) {
         let err = match dialed {
             Ok(Ok((conn, stream, hello))) => {
                 backoff = BACKOFF_MIN;
+                fails = 0;
+                relink_every = RELINK_EVERY;
+                relink_pending = false;
                 last_err.clear();
                 {
                     let mut s = peer.state();
@@ -1428,6 +1494,39 @@ async fn supervise(ep: Endpoint, sh: Arc<Shared>, peer: Arc<Peer>) {
                 debug!(peer = %peer.name, "connect failed: {e}");
             }
             peer.state().last_error = Some(e);
+            let now = Instant::now();
+            let since_request = peer
+                .last_request()
+                .map(|t| now.saturating_duration_since(t));
+            fails = count_failure(fails, since_request);
+            let since_relink = last_relink.map(|t| now.saturating_duration_since(t));
+            if should_relink(fails, since_relink, relink_every) {
+                // iroh#4639/#4600: while any connection with the peer is open (its own
+                // incoming ones), a new dial only tries the remote's selected path, which
+                // may be dead. Closing them all makes both sides start from scratch.
+                sh.detached.mark_relink(&peer.name);
+                let n = sh.close_peer(&peer, CLOSE_RELINK, b"relink");
+                info!(
+                    peer = %peer.name,
+                    "relink: {fails} dials failed in a row while the peer is talking; \
+                     closed {n} connection(s) with it, redialing"
+                );
+                if relink_pending {
+                    // The previous relink did not bring the link back (no successful
+                    // dial since): space them out instead of cutting the peer's link
+                    // every 30 s, e.g. when it can reach us but we cannot reach it.
+                    relink_every = next_relink_every(relink_every);
+                }
+                relink_pending = true;
+                fails = 0;
+                last_relink = Some(now);
+                backoff = BACKOFF_MIN;
+                tokio::select! {
+                    _ = tokio::time::sleep(RELINK_SETTLE) => {}
+                    _ = peer.until_retired() => {}
+                }
+                continue;
+            }
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
@@ -1638,6 +1737,45 @@ fn dialog(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relink_after_failures_while_the_peer_talks() {
+        let ms = Duration::from_millis;
+        // Failures count only while the peer talks to us; a silent peer resets the streak
+        // (asleep, or simply gone: nothing to relink).
+        let mut f = 0;
+        for _ in 0..RELINK_AFTER {
+            f = count_failure(f, Some(ms(700)));
+        }
+        assert_eq!(f, RELINK_AFTER);
+        assert_eq!(count_failure(f, None), 0);
+        assert_eq!(count_failure(f, Some(ALIVE_WINDOW + ms(1))), 0);
+        assert_eq!(count_failure(0, Some(ALIVE_WINDOW)), 1);
+
+        let every = RELINK_EVERY;
+        assert!(!should_relink(RELINK_AFTER - 1, None, every));
+        assert!(should_relink(RELINK_AFTER, None, every), "first relink");
+        assert!(
+            !should_relink(RELINK_AFTER, Some(Duration::from_secs(29)), every),
+            "at most once per 30 s"
+        );
+        assert!(should_relink(RELINK_AFTER, Some(RELINK_EVERY), every));
+
+        // Relinks that do not bring the link back space out: 30 s, 60 s, ... 10 min.
+        let mut every = RELINK_EVERY;
+        let mut steps = vec![every.as_secs()];
+        while every < RELINK_EVERY_MAX {
+            every = next_relink_every(every);
+            steps.push(every.as_secs());
+        }
+        assert_eq!(steps, [30, 60, 120, 240, 480, 600]);
+        assert_eq!(next_relink_every(RELINK_EVERY_MAX), RELINK_EVERY_MAX);
+        assert!(!should_relink(
+            RELINK_AFTER,
+            Some(Duration::from_secs(59)),
+            Duration::from_secs(60)
+        ));
+    }
 
     #[test]
     fn missed_heartbeat_tolerated_only_while_the_peer_talks() {

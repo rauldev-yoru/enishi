@@ -51,6 +51,8 @@ const FRAME_COST: usize = 16;
 const CALLER_GONE_CLOSE_CODES: [u32; 2] = [3, 4];
 /// Stream error code of a deliberate caller exit (`session::STREAM_CLIENT_GONE`).
 const RESET_CLIENT_GONE: u32 = 1;
+/// How long after [`Registry::mark_relink`] a local close counts as that relink.
+const RELINK_GRACE: Duration = Duration::from_secs(2);
 
 pub(crate) fn buffer_cap() -> usize {
     std::env::var(BUFFER_ENV)
@@ -154,6 +156,8 @@ struct Slot {
 #[derive(Default)]
 pub(crate) struct Registry {
     slots: Mutex<HashMap<u64, Slot>>,
+    /// Peers whose connections this daemon closed for a relink (design D36), and when.
+    relinks: Mutex<HashMap<String, Instant>>,
 }
 
 impl Registry {
@@ -189,6 +193,24 @@ impl Registry {
         (bool::from(ok) && s.peer == peer).then(|| s.tx.clone())
     }
 
+    /// This daemon is about to close every connection with `peer` for a relink (design
+    /// D36): its sessions must detach, not die as on a shutdown or removal.
+    pub(crate) fn mark_relink(&self, peer: &str) {
+        self.relinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.to_string(), Instant::now());
+    }
+
+    /// A local close of `peer`'s connections now is a relink.
+    fn relinking(&self, peer: &str) -> bool {
+        self.relinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .is_some_and(|t| t.elapsed() < RELINK_GRACE)
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().len()
@@ -200,6 +222,9 @@ impl Registry {
 enum Ctl {
     Ack(u64),
     StdinEof,
+    /// This daemon closed the connection: a shutdown or removal (gone), or a relink
+    /// (detach) — the hub knows which.
+    LocallyClosed(String),
     /// The caller ended the session on purpose (reset, finished, shut down).
     Gone(String),
     /// The link died: detach.
@@ -225,6 +250,15 @@ fn caller_gone(e: &anyhow::Error) -> bool {
         }
         _ => io.kind() == std::io::ErrorKind::ConnectionReset,
     }
+}
+
+/// Whether a read error on a session stream comes from this daemon closing the connection.
+fn locally_closed(e: &anyhow::Error) -> bool {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .and_then(|io| io.get_ref())
+        .and_then(|i| i.downcast_ref::<ReadError>())
+        .is_some_and(|r| matches!(r, ReadError::ConnectionLost(ConnectionError::LocallyClosed)))
 }
 
 fn spawn_reader(
@@ -257,6 +291,10 @@ fn spawn_reader(
                 Ok(other) => {
                     debug!("resumable session: ignoring {other:?} from the caller");
                     continue;
+                }
+                Err(e) if locally_closed(&e) => {
+                    let _ = ctl.send((epoch, Ctl::LocallyClosed(format!("{e:#}"))));
+                    return;
                 }
                 Err(e) if caller_gone(&e) => {
                     let _ = ctl.send((epoch, Ctl::Gone(format!("{e:#}"))));
@@ -370,7 +408,8 @@ pub(crate) async fn run_hub(
 ) -> (Outcome, HubEnd) {
     let (att_tx, mut att_rx) = mpsc::unbounded_channel::<Attach>();
     reg.insert(t.id, peer, t.token, att_tx);
-    let r = hub(t, running, timeout, send, recv, &mut att_rx, ev).await;
+    let relinking = || reg.relinking(peer);
+    let r = hub(t, running, timeout, send, recv, &mut att_rx, ev, &relinking).await;
     reg.remove(t.id);
     // Resumes that raced with the end are refused, not left hanging.
     att_rx.close();
@@ -385,6 +424,7 @@ pub(crate) async fn run_hub(
     r
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn hub(
     t: &Ticket,
     running: Running,
@@ -393,6 +433,7 @@ async fn hub(
     recv: RecvStream,
     att_rx: &mut mpsc::UnboundedReceiver<Attach>,
     ev: &dyn Events,
+    relinking: &(dyn Fn() -> bool + Sync),
 ) -> (Outcome, HubEnd) {
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(8);
     let (out_tx, mut out_rx) = mpsc::channel::<ExecFrame>(8);
@@ -531,6 +572,18 @@ async fn hub(
                         if cur.is_some() {
                             detach!(why);
                         }
+                    }
+                    Ctl::LocallyClosed(why) if relinking() => {
+                        if cur.is_some() {
+                            detach!(format!("relink: {why}"));
+                        }
+                    }
+                    Ctl::LocallyClosed(why) => {
+                        debug!(session = t.id, "connection closed here: {why}");
+                        if end.is_some() {
+                            finish!(HubEnd::Done);
+                        }
+                        finish!(HubEnd::CallerGone);
                     }
                 }
             }
@@ -699,6 +752,15 @@ mod tests {
     }
 
     #[test]
+    fn relink_marks_local_closes_for_a_while() {
+        let reg = Registry::default();
+        assert!(!reg.relinking("pc"));
+        reg.mark_relink("pc");
+        assert!(reg.relinking("pc"));
+        assert!(!reg.relinking("other"));
+    }
+
+    #[test]
     fn caller_gone_classification() {
         let io = |kind, inner: ReadError| anyhow::Error::from(std::io::Error::new(kind, inner));
         use std::io::ErrorKind::*;
@@ -735,6 +797,12 @@ mod tests {
         assert!(caller_gone(&closed(4)), "caller daemon shut down");
         assert!(caller_gone(&closed(3)), "we were removed");
         assert!(!caller_gone(&closed(2)), "link reset: detach");
+        assert!(!caller_gone(&closed(5)), "peer relinks: detach");
+        assert!(locally_closed(&io(
+            NotConnected,
+            ReadError::ConnectionLost(ConnectionError::LocallyClosed)
+        )));
+        assert!(!locally_closed(&closed(5)));
         assert!(!caller_gone(&anyhow::anyhow!("something else")));
     }
 }
