@@ -493,6 +493,38 @@ sessions), default 10 min, max 24 h, `0` = off. Audit: the caller logs `detach` 
 and `resume` (re-sent input frames); the peer logs `detach`, `resume` (replayed frames,
 time detached), `expire` and `lost` (`event` + `detail` fields), plus the usual end line.
 
+### 5.2 Link self-heal (0.1.3, D36–D38)
+
+Problem (#1): after a heartbeat timeout during a bulk upload, the server marked the PC
+offline for 1h38m while the PC kept its own link online. Every server redial timed
+out (`no answer in 3000 ms`), even though the PC's pings kept arriving and the PC
+accepted fresh dials from other keys. Only restarting the server daemon fixed it.
+
+Cause (upstream, iroh ≤ 1.7.0: [iroh#4639](https://github.com/n0-computer/iroh/issues/4639),
+[iroh#4600](https://github.com/n0-computer/iroh/issues/4600)): while any connection to a
+remote is open, a new `connect()` sends its handshake only to that remote's
+`selected_path` (without the path's local IP). iroh clears `selected_path` only when the
+last connection to the remote closes. enishi always holds the peer's own incoming
+`ctl`/`stream` pair, so when our pair drops, our redial can stay pinned to a dead path
+for as long as the peer is up. D6 does not prevent the trigger either: the two
+connections share one path, and over a relay one relay queue (iroh ≤ 1.5 stalled every
+relay send when that queue was full).
+
+- **Heartbeat liveness (D37).** A missed heartbeat marks the peer offline only if the
+  peer is silent too: no inbound ctl request from it within the alive window (3 s). While
+  its own requests keep arriving, up to 3 consecutive misses are tolerated before going
+  offline anyway. A sleeping peer sends nothing, so sleep detection is unchanged. During
+  tolerated misses, calls still go out (maybe slowly) instead of failing fast with `255`.
+- **Relink (D36).** When our dial fails 3 times in a row while the peer is alive (same
+  window), the daemon closes every connection with that peer, its incoming ones
+  included, with close code 5 `relink`, then redials at once. This drops iroh's
+  `selected_path` on both sides, and the peer sees `closed by peer: relink (code 5)` and
+  redials as usual. Sessions on the closed connections detach and resume (D18). At most
+  one relink per peer per 30 s, logged at INFO.
+- **iroh 1.7.0 (D38)**, for the relay back-pressure fixes (1.4.2, 1.6.0). 1.7 enables
+  post-quantum key exchange by default, so a mixed pair (0.1.3-rc.2 ↔ rc.3) must keep
+  connecting: rollout updates the PC first.
+
 ## 6. Security
 
 - Identity = Ed25519 key (iroh EndpointId). The only thing that authenticates a peer.
@@ -1088,6 +1120,9 @@ and minisign signatures (§6.5, §7).
 | **D33** | Leaving the session: Windows tries job breakaway → `explorer.exe` as parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`, to be measured under the logon task before implementation) → in-process WMI create, never a scheduled task; default show mode no-activate (best effort), never triggers UAC (reports elevation-required). Linux: `systemd-run --user` transient unit with the GUI environment, fallback `setsid -f` (§11.3). |
 | **D34** | Own `launch` grant shaped like `ExecPolicy` (D21 program rules + env filter), also required for `stop`/`--list`; the D20 remote-session check treats registry processes and their descendants as remote; enishi's own binaries are refused as launch targets; `grant` warns when push roots overlap launch rules; launch/stop audited (§11.3). |
 | **D35** | Ships in 0.1.7: after 0.1.6, before the full red-team re-run, which then also covers S15–S17. Callers keep their `exec`-based helpers until then (§11.4). |
+| **D36** | Relink: when our dial to a peer fails 3 times in a row while the peer is alive (inbound ctl request within 3 s), close every connection with it, incoming included, with code 5 `relink` and redial at once; at most once per peer per 30 s. Works around iroh#4639/#4600 (new connections pinned to the remote's selected path while any connection is open) without a daemon restart (§5.2). 0.1.3-rc.3. |
+| **D37** | Heartbeat liveness: a missed heartbeat marks a peer offline only when the peer is silent too; while its own ctl requests keep arriving, up to 3 consecutive misses are tolerated. Sleep detection is unchanged (§5.2). 0.1.3-rc.3. |
+| **D38** | iroh 1.4.1 → 1.7.0 (noq 1.7.0) for the relay back-pressure fixes; a mixed rc.2 ↔ rc.3 pair must connect, since the PC is updated first (§5.2). 0.1.3-rc.3. |
 
 ## 11. `push` and `launch` (decided D27–D35 — implementation scheduled for 0.1.7)
 
